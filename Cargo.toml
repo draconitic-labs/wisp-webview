@@ -1,0 +1,27 @@
+[package]
+name = "wisp-webview"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "An add-on for wisp apps: web content in a window, through the system's own web engine (WebKitGTK, WebView2, WKWebView)."
+license = "MIT"
+readme = "README.md"
+keywords = ["webview", "gui", "desktop", "wisp"]
+categories = ["gui"]
+
+# wisp is the only crate. The web engine is the operating system's, reached
+# through its C, COM or Objective-C interface: WebKitGTK is loaded at run
+# time, so building needs no development packages.
+[dependencies]
+wisp = { path = "../wisp" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[[test]]
+name = "engine"
+harness = false
