@@ -1,0 +1,516 @@
+//! Linux: WebKitGTK 4.1 in a GTK 3 window.
+//!
+//! The libraries are opened with `dlopen` when the first webview opens, so
+//! building needs no development packages and an app that never opens a
+//! webview never loads them. GTK runs on wisp's thread: its main context
+//! (GLib's) joins wisp's `poll` through `wisp::ext::add_loop_source`, so one
+//! loop serves both.
+//!
+//! Signatures are those of the headers of WebKitGTK 2.54 (API 4.1), GTK
+//! 3.24 and GLib 2.86.
+
+use crate::{Event, Hooks, WebviewOptions, bridge_script};
+use std::cell::Cell;
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
+use std::io;
+use std::rc::Rc;
+use std::sync::OnceLock;
+use std::thread::ThreadId;
+use std::time::Duration;
+use wisp::ext::{LoopSource, PollFd, add_loop_source};
+
+type Ptr = *mut c_void;
+type GBool = c_int;
+type Notify = unsafe extern "C" fn(Ptr, Ptr);
+type AsyncReady = unsafe extern "C" fn(Ptr, Ptr, Ptr);
+
+const FALSE: GBool = 0;
+const TRUE: GBool = 1;
+const RTLD_NOW: c_int = 2;
+const RTLD_GLOBAL: c_int = 0x100;
+const GTK_WINDOW_TOPLEVEL: c_int = 0;
+const INJECT_TOP_FRAME: c_int = 1;
+const INJECT_AT_DOCUMENT_START: c_int = 0;
+const POLICY_NAVIGATION: c_int = 0;
+const POLICY_NEW_WINDOW: c_int = 1;
+const LOAD_FINISHED: c_int = 3;
+
+unsafe extern "C" {
+    fn dlopen(file: *const c_char, mode: c_int) -> Ptr;
+    fn dlsym(handle: Ptr, name: *const c_char) -> Ptr;
+    fn dlerror() -> *const c_char;
+}
+
+/// `dlopen` a library by its soname.
+fn open_library(name: &CStr) -> io::Result<Ptr> {
+    // SAFETY: a NUL-terminated name; loading runs the library's constructors,
+    // which is what using it means.
+    let handle = unsafe { dlopen(name.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
+    if handle.is_null() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("could not load {}: {}", name.to_string_lossy(), last_error())));
+    }
+    Ok(handle)
+}
+
+fn symbol(handle: Ptr, name: &CStr) -> Ptr {
+    // SAFETY: a handle from dlopen and a NUL-terminated name.
+    unsafe { dlsym(handle, name.as_ptr()) }
+}
+
+fn last_error() -> String {
+    // SAFETY: dlerror returns null or a NUL-terminated message.
+    let e = unsafe { dlerror() };
+    if e.is_null() {
+        return "unknown error".into();
+    }
+    // SAFETY: not null, so a NUL-terminated message.
+    unsafe { CStr::from_ptr(e) }.to_string_lossy().into_owned()
+}
+
+macro_rules! api {
+    ($($lib:literal { $($name:ident: fn($($arg:ty),*) $(-> $ret:ty)?;)* })*) => {
+        /// The C functions used, from the libraries' exported symbols.
+        struct Api {
+            $($($name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*)*
+            /// `webkit_web_view_evaluate_javascript`, WebKitGTK 2.40 and later.
+            evaluate: Option<unsafe extern "C" fn(Ptr, *const c_char, isize, *const c_char, *const c_char, Ptr, Option<AsyncReady>, Ptr)>,
+            /// `webkit_web_view_run_javascript`, for older WebKitGTK.
+            run_javascript: Option<unsafe extern "C" fn(Ptr, *const c_char, Ptr, Option<AsyncReady>, Ptr)>,
+        }
+
+        impl Api {
+            fn load() -> io::Result<Api> {
+                let mut missing = Vec::new();
+                $(let lib = open_library($lib)?;
+                $(let $name = symbol(lib, &CString::new(stringify!($name)).unwrap());
+                if $name.is_null() { missing.push(stringify!($name)); })*)*
+                let webkit = open_library(c"libwebkit2gtk-4.1.so.0")?;
+                let evaluate = symbol(webkit, c"webkit_web_view_evaluate_javascript");
+                let run_javascript = symbol(webkit, c"webkit_web_view_run_javascript");
+                if evaluate.is_null() && run_javascript.is_null() {
+                    missing.push("webkit_web_view_evaluate_javascript");
+                }
+                if !missing.is_empty() {
+                    return Err(io::Error::new(io::ErrorKind::Unsupported, format!("the installed GTK or WebKitGTK lacks {}", missing.join(", "))));
+                }
+                // SAFETY: each symbol is the function of that name, whose C
+                // signature the field's type spells out; null ones became
+                // errors above or are None below.
+                unsafe {
+                    Ok(Api {
+                        $($($name: std::mem::transmute::<Ptr, unsafe extern "C" fn($($arg),*) $(-> $ret)?>($name),)*)*
+                        evaluate: (!evaluate.is_null()).then(|| std::mem::transmute(evaluate)),
+                        run_javascript: (!run_javascript.is_null()).then(|| std::mem::transmute(run_javascript)),
+                    })
+                }
+            }
+        }
+    };
+}
+
+api! {
+    c"libglib-2.0.so.0" {
+        g_main_context_default: fn() -> Ptr;
+        g_main_context_acquire: fn(Ptr) -> GBool;
+        g_main_context_prepare: fn(Ptr, *mut c_int) -> GBool;
+        g_main_context_query: fn(Ptr, c_int, *mut c_int, *mut PollFd, c_int) -> c_int;
+        g_main_context_check: fn(Ptr, c_int, *mut PollFd, c_int) -> GBool;
+        g_main_context_dispatch: fn(Ptr);
+        g_set_prgname: fn(*const c_char);
+        g_free: fn(Ptr);
+    }
+    c"libgobject-2.0.so.0" {
+        g_signal_connect_data: fn(Ptr, *const c_char, Ptr, Ptr, Option<Notify>, c_uint) -> c_ulong;
+        g_object_unref: fn(Ptr);
+    }
+    c"libgdk-3.so.0" {
+        gdk_set_program_class: fn(*const c_char);
+    }
+    c"libgtk-3.so.0" {
+        gtk_init_check: fn(*mut c_int, *mut Ptr) -> GBool;
+        gtk_window_new: fn(c_int) -> Ptr;
+        gtk_window_set_title: fn(Ptr, *const c_char);
+        gtk_window_set_default_size: fn(Ptr, c_int, c_int);
+        gtk_window_close: fn(Ptr);
+        gtk_widget_set_size_request: fn(Ptr, c_int, c_int);
+        gtk_container_add: fn(Ptr, Ptr);
+        gtk_widget_show_all: fn(Ptr);
+        gtk_widget_grab_focus: fn(Ptr);
+        gtk_widget_destroy: fn(Ptr);
+    }
+    c"libjavascriptcoregtk-4.1.so.0" {
+        jsc_value_is_string: fn(Ptr) -> GBool;
+        jsc_value_to_string: fn(Ptr) -> *mut c_char;
+    }
+    c"libwebkit2gtk-4.1.so.0" {
+        webkit_web_context_new: fn() -> Ptr;
+        webkit_web_context_new_ephemeral: fn() -> Ptr;
+        webkit_web_context_new_with_website_data_manager: fn(Ptr) -> Ptr;
+        webkit_web_view_new_with_context: fn(Ptr) -> Ptr;
+        webkit_web_view_get_user_content_manager: fn(Ptr) -> Ptr;
+        webkit_web_view_get_settings: fn(Ptr) -> Ptr;
+        webkit_web_view_load_uri: fn(Ptr, *const c_char);
+        webkit_web_view_get_uri: fn(Ptr) -> *const c_char;
+        webkit_settings_set_enable_developer_extras: fn(Ptr, GBool);
+        webkit_user_script_new: fn(*const c_char, c_int, c_int, *const *const c_char, *const *const c_char) -> Ptr;
+        webkit_user_script_unref: fn(Ptr);
+        webkit_user_content_manager_add_script: fn(Ptr, Ptr);
+        webkit_user_content_manager_register_script_message_handler: fn(Ptr, *const c_char) -> GBool;
+        webkit_javascript_result_get_js_value: fn(Ptr) -> Ptr;
+        webkit_navigation_policy_decision_get_navigation_action: fn(Ptr) -> Ptr;
+        webkit_navigation_action_get_request: fn(Ptr) -> Ptr;
+        webkit_uri_request_get_uri: fn(Ptr) -> *const c_char;
+        webkit_policy_decision_ignore: fn(Ptr);
+    }
+}
+
+/// `webkit_website_data_manager_new`, which takes property names and values
+/// and a terminating null.
+type DataManagerNew = unsafe extern "C" fn(*const c_char, ...) -> Ptr;
+
+/// The loaded libraries, or why they could not be loaded.
+fn api() -> io::Result<&'static Api> {
+    static API: OnceLock<Result<Api, (io::ErrorKind, String)>> = OnceLock::new();
+    API.get_or_init(|| Api::load().map_err(|e| (e.kind(), e.to_string()))).as_ref().map_err(|(kind, message)| io::Error::new(*kind, message.clone()))
+}
+
+/// Start GTK on this thread, once, and have wisp's loop run GLib's.
+fn start_gtk(api: &'static Api, app_id: Option<&str>) -> io::Result<()> {
+    static STARTED: OnceLock<Result<ThreadId, String>> = OnceLock::new();
+    let here = std::thread::current().id();
+    let started = STARTED.get_or_init(|| {
+        if let Some(id) = app_id.and_then(|id| CString::new(id).ok()) {
+            // SAFETY: NUL-terminated strings, copied by GLib and GDK; before
+            // GTK starts, as both require.
+            unsafe {
+                (api.g_set_prgname)(id.as_ptr());
+                (api.gdk_set_program_class)(id.as_ptr());
+            }
+        }
+        // SAFETY: no arguments to parse; called once, on the thread that
+        // will run GTK.
+        if unsafe { (api.gtk_init_check)(std::ptr::null_mut(), std::ptr::null_mut()) } == FALSE {
+            return Err("GTK could not open the display".to_string());
+        }
+        // SAFETY: the default context exists for the life of the process;
+        // acquiring it makes this thread its owner, which iterating needs.
+        let context = unsafe {
+            let context = (api.g_main_context_default)();
+            (api.g_main_context_acquire)(context);
+            context
+        };
+        add_loop_source(Glib { api, context, priority: 0, fds: Vec::new(), count: 0 });
+        Ok(here)
+    });
+    match started {
+        Ok(thread) if *thread == here => Ok(()),
+        Ok(_) => Err(io::Error::other("every webview must be opened on the thread that runs the app")),
+        Err(message) => Err(io::Error::other(message.clone())),
+    }
+}
+
+/// GLib's main context, iterated by wisp's loop: the steps of
+/// `g_main_context_iterate`, with wisp doing the `poll`.
+struct Glib {
+    api: &'static Api,
+    context: Ptr,
+    priority: c_int,
+    /// GLib's `GPollFD`s, which have `struct pollfd`'s layout on Linux.
+    fds: Vec<PollFd>,
+    count: usize,
+}
+
+impl LoopSource for Glib {
+    fn prepare(&mut self, out: &mut Vec<PollFd>) -> Option<Duration> {
+        let api = self.api;
+        // SAFETY: this thread owns the context (start_gtk acquired it), and
+        // `fds` has room for the number passed.
+        let (ready, timeout) = unsafe {
+            let ready = (api.g_main_context_prepare)(self.context, &mut self.priority) != FALSE;
+            let mut timeout: c_int = -1;
+            loop {
+                let wanted = (api.g_main_context_query)(self.context, self.priority, &mut timeout, self.fds.as_mut_ptr(), self.fds.len() as c_int) as usize;
+                if wanted <= self.fds.len() {
+                    self.count = wanted;
+                    break;
+                }
+                self.fds.resize(wanted, PollFd::default());
+            }
+            (ready, timeout)
+        };
+        out.extend_from_slice(&self.fds[..self.count]);
+        if ready {
+            Some(Duration::ZERO)
+        } else {
+            u64::try_from(timeout).ok().map(Duration::from_millis)
+        }
+    }
+
+    fn dispatch(&mut self, fds: &[PollFd]) {
+        self.fds[..self.count].copy_from_slice(fds);
+        let api = self.api;
+        // SAFETY: the descriptors `query` gave, with what poll saw, on the
+        // owning thread, right after the `prepare` they belong to.
+        unsafe {
+            if (api.g_main_context_check)(self.context, self.priority, self.fds.as_mut_ptr(), self.count as c_int) != FALSE {
+                (api.g_main_context_dispatch)(self.context);
+            }
+        }
+    }
+}
+
+/// What every signal handler of one webview reaches through its user data.
+struct Shared {
+    api: &'static Api,
+    hooks: Hooks,
+    /// Null once the window is destroyed.
+    window: Cell<Ptr>,
+    view: Cell<Ptr>,
+}
+
+pub(crate) struct View {
+    shared: Rc<Shared>,
+}
+
+impl View {
+    pub(crate) fn open(options: &WebviewOptions, hooks: Hooks) -> io::Result<View> {
+        let api = api()?;
+        start_gtk(api, options.app_id.as_deref())?;
+        let text = |s: &str| CString::new(s).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "text with a NUL character"));
+        let title = text(&options.title)?;
+        let url = text(&options.url)?;
+        let bridge = text(&bridge_script("window.webkit.messageHandlers.wisp.postMessage(text)"))?;
+        let init = options.init_script.as_deref().map(text).transpose()?;
+        let data = match (&options.incognito, &options.data_dir) {
+            (false, Some(dir)) => Some((text(&dir.join("data").to_string_lossy())?, text(&dir.join("cache").to_string_lossy())?)),
+            _ => None,
+        };
+        let px = |v: f64| v.round().clamp(1.0, f64::from(c_int::MAX)) as c_int;
+
+        // SAFETY: GTK was started on this thread. Every pointer passed is
+        // either one GTK or WebKit just returned or a NUL-terminated string
+        // that outlives the call; WebKit copies the strings it keeps.
+        unsafe {
+            let context = if options.incognito {
+                (api.webkit_web_context_new_ephemeral)()
+            } else if let Some((data_dir, cache_dir)) = &data {
+                let webkit = open_library(c"libwebkit2gtk-4.1.so.0")?;
+                let new = symbol(webkit, c"webkit_website_data_manager_new");
+                if new.is_null() {
+                    return Err(io::Error::new(io::ErrorKind::Unsupported, "the installed WebKitGTK lacks webkit_website_data_manager_new"));
+                }
+                let new: DataManagerNew = std::mem::transmute(new);
+                let manager = new(c"base-data-directory".as_ptr(), data_dir.as_ptr(), c"base-cache-directory".as_ptr(), cache_dir.as_ptr(), std::ptr::null::<c_char>());
+                let context = (api.webkit_web_context_new_with_website_data_manager)(manager);
+                (api.g_object_unref)(manager);
+                context
+            } else {
+                // A context of its own, with WebKit's default folders.
+                (api.webkit_web_context_new)()
+            };
+            let view = (api.webkit_web_view_new_with_context)(context);
+            (api.g_object_unref)(context);
+            let settings = (api.webkit_web_view_get_settings)(view);
+            (api.webkit_settings_set_enable_developer_extras)(settings, GBool::from(options.devtools));
+
+            let content = (api.webkit_web_view_get_user_content_manager)(view);
+            for source in std::iter::once(&bridge).chain(init.as_ref()) {
+                let script = (api.webkit_user_script_new)(source.as_ptr(), INJECT_TOP_FRAME, INJECT_AT_DOCUMENT_START, std::ptr::null(), std::ptr::null());
+                (api.webkit_user_content_manager_add_script)(content, script);
+                (api.webkit_user_script_unref)(script);
+            }
+            (api.webkit_user_content_manager_register_script_message_handler)(content, c"wisp".as_ptr());
+
+            let window = (api.gtk_window_new)(GTK_WINDOW_TOPLEVEL);
+            (api.gtk_window_set_title)(window, title.as_ptr());
+            (api.gtk_window_set_default_size)(window, px(options.size.0), px(options.size.1));
+            if let Some((w, h)) = options.min_size {
+                (api.gtk_widget_set_size_request)(view, px(w), px(h));
+            }
+            (api.gtk_container_add)(window, view);
+
+            let shared = Rc::new(Shared { api, hooks, window: Cell::new(window), view: Cell::new(view) });
+            connect(&shared, window, c"delete-event", on_delete as *const ());
+            connect(&shared, window, c"destroy", on_destroy as *const ());
+            connect(&shared, view, c"decide-policy", on_decide_policy as *const ());
+            connect(&shared, view, c"load-changed", on_load_changed as *const ());
+            connect(&shared, view, c"web-process-terminated", on_terminated as *const ());
+            connect(&shared, content, c"script-message-received::wisp", on_message as *const ());
+
+            (api.gtk_widget_show_all)(window);
+            (api.gtk_widget_grab_focus)(view);
+            (api.webkit_web_view_load_uri)(view, url.as_ptr());
+            Ok(View { shared })
+        }
+    }
+
+    pub(crate) fn eval(&self, script: &str) {
+        let view = self.shared.view.get();
+        let Ok(script) = CString::new(script) else { return };
+        if view.is_null() {
+            return;
+        }
+        let api = self.shared.api;
+        // SAFETY: a live view and a NUL-terminated script, which WebKit
+        // copies; with no callback the result is dropped.
+        unsafe {
+            if let Some(evaluate) = api.evaluate {
+                evaluate(view, script.as_ptr(), -1, std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), None, std::ptr::null_mut());
+            } else if let Some(run) = api.run_javascript {
+                run(view, script.as_ptr(), std::ptr::null_mut(), None, std::ptr::null_mut());
+            }
+        }
+    }
+
+    pub(crate) fn request_close(&self) {
+        let window = self.shared.window.get();
+        if !window.is_null() {
+            // SAFETY: a live window; this emits delete-event, as the close
+            // button does.
+            unsafe { (self.shared.api.gtk_window_close)(window) };
+        }
+    }
+
+    pub(crate) fn close(&mut self) {
+        let window = self.shared.window.get();
+        if !window.is_null() {
+            // SAFETY: a live window. Destroying it emits destroy, whose
+            // handler clears the pointers.
+            unsafe { (self.shared.api.gtk_widget_destroy)(window) };
+        }
+    }
+
+    pub(crate) fn set_title(&self, title: &str) {
+        let window = self.shared.window.get();
+        if let (false, Ok(title)) = (window.is_null(), CString::new(title)) {
+            // SAFETY: a live window and a NUL-terminated title GTK copies.
+            unsafe { (self.shared.api.gtk_window_set_title)(window, title.as_ptr()) };
+        }
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Connect `handler` to `signal` of `object`, with a reference to `shared`
+/// as its data, released when the handler goes with the object.
+///
+/// # Safety
+/// `object` is a live GObject with that signal, and `handler` is an `extern
+/// "C"` function with the signal's signature and `Shared` data.
+unsafe fn connect(shared: &Rc<Shared>, object: Ptr, signal: &CStr, handler: *const ()) {
+    unsafe extern "C" fn release(data: Ptr, _closure: Ptr) {
+        // SAFETY: the reference `connect` leaked for this handler, released
+        // once, when GLib drops the handler.
+        drop(unsafe { Rc::from_raw(data as *const Shared) });
+    }
+    let data = Rc::into_raw(Rc::clone(shared)) as Ptr;
+    // SAFETY: as the caller vouches; GLib calls `release` exactly once.
+    unsafe { (shared.api.g_signal_connect_data)(object, signal.as_ptr(), handler as Ptr, data, Some(release), 0) };
+}
+
+/// The `Shared` a handler was connected with.
+///
+/// # Safety
+/// `data` is the user data `connect` passed, still held by the handler.
+unsafe fn shared<'a>(data: Ptr) -> &'a Shared {
+    // SAFETY: as the caller vouches.
+    unsafe { &*(data as *const Shared) }
+}
+
+/// A string WebKit owns, copied.
+///
+/// # Safety
+/// `s` is null or NUL-terminated.
+unsafe fn copy(s: *const c_char) -> String {
+    if s.is_null() {
+        return String::new();
+    }
+    // SAFETY: as the caller vouches, and not null.
+    unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned()
+}
+
+unsafe extern "C" fn on_delete(_window: Ptr, _event: Ptr, data: Ptr) -> GBool {
+    // SAFETY: connected with Shared data.
+    unsafe { shared(data) }.hooks.emit(Event::CloseRequested);
+    // Handled: nothing closes until the app calls close.
+    TRUE
+}
+
+unsafe extern "C" fn on_destroy(_window: Ptr, data: Ptr) {
+    // SAFETY: connected with Shared data.
+    let shared = unsafe { shared(data) };
+    shared.window.set(std::ptr::null_mut());
+    shared.view.set(std::ptr::null_mut());
+    shared.hooks.emit(Event::Closed);
+}
+
+unsafe extern "C" fn on_decide_policy(_view: Ptr, decision: Ptr, kind: c_int, data: Ptr) -> GBool {
+    // SAFETY: connected with Shared data; for the navigation and new-window
+    // kinds, `decision` is a navigation policy decision.
+    unsafe {
+        let shared = shared(data);
+        if kind != POLICY_NAVIGATION && kind != POLICY_NEW_WINDOW {
+            return FALSE;
+        }
+        let api = shared.api;
+        let action = (api.webkit_navigation_policy_decision_get_navigation_action)(decision);
+        let request = (api.webkit_navigation_action_get_request)(action);
+        let url = copy((api.webkit_uri_request_get_uri)(request));
+        if kind == POLICY_NAVIGATION && shared.hooks.navigate(&url) {
+            return FALSE;
+        }
+        if kind == POLICY_NEW_WINDOW {
+            shared.hooks.new_window(&url);
+        }
+        (api.webkit_policy_decision_ignore)(decision);
+        TRUE
+    }
+}
+
+unsafe extern "C" fn on_load_changed(view: Ptr, event: c_int, data: Ptr) {
+    if event == LOAD_FINISHED {
+        // SAFETY: connected with Shared data, on a live view.
+        unsafe {
+            let shared = shared(data);
+            let url = copy((shared.api.webkit_web_view_get_uri)(view));
+            shared.hooks.emit(Event::Loaded { url });
+        }
+    }
+}
+
+unsafe extern "C" fn on_terminated(_view: Ptr, reason: c_int, data: Ptr) {
+    let why = match reason {
+        0 => "the web content process crashed",
+        1 => "the web content process ran out of memory",
+        _ => "the web content process was ended",
+    };
+    // SAFETY: connected with Shared data.
+    unsafe { shared(data) }.hooks.emit(Event::Failed(why.into()));
+}
+
+unsafe extern "C" fn on_message(_content: Ptr, result: Ptr, data: Ptr) {
+    // SAFETY: connected with Shared data; `result` is the message's
+    // WebKitJavascriptResult, valid for the call. The page's address is read
+    // now, when the message arrives.
+    unsafe {
+        let shared = shared(data);
+        let api = shared.api;
+        let view = shared.view.get();
+        if view.is_null() {
+            return;
+        }
+        let value = (api.webkit_javascript_result_get_js_value)(result);
+        if (api.jsc_value_is_string)(value) == FALSE {
+            return;
+        }
+        let raw = (api.jsc_value_to_string)(value);
+        let text = copy(raw);
+        (api.g_free)(raw as Ptr);
+        let page = copy((api.webkit_web_view_get_uri)(view));
+        shared.hooks.message(&page, &text);
+    }
+}
