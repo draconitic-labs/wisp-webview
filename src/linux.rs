@@ -9,7 +9,7 @@
 //! Signatures are those of the headers of WebKitGTK 2.54 (API 4.1), GTK
 //! 3.24 and GLib 2.86.
 
-use crate::{Event, Hooks, WebviewOptions, bridge_script};
+use crate::{Event, Hooks, WebviewOptions, bridge_script, init_script};
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
 use std::io;
@@ -280,7 +280,7 @@ impl View {
         let title = text(&options.title)?;
         let url = text(&options.url)?;
         let bridge = text(&bridge_script("window.webkit.messageHandlers.wisp.postMessage(text)"))?;
-        let init = options.init_script.as_deref().map(text).transpose()?;
+        let init = options.init_script.as_deref().map(|s| text(&init_script(s))).transpose()?;
         let data = match (&options.incognito, &options.data_dir) {
             (false, Some(dir)) => Some((text(&dir.join("data").to_string_lossy())?, text(&dir.join("cache").to_string_lossy())?)),
             _ => None,

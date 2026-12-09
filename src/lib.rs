@@ -116,7 +116,9 @@ impl WebviewOptions {
         self
     }
     /// JavaScript that runs in the top frame before the page's own scripts,
-    /// on every load, reloads included.
+    /// on every load, reloads included. It runs as the body of a function,
+    /// so its declarations are its own: set properties of `window` to give
+    /// the page values.
     pub fn init_script(mut self, script: impl Into<String>) -> Self {
         self.init_script = Some(script.into());
         self
@@ -128,8 +130,9 @@ impl WebviewOptions {
     }
     /// Where the engine may keep its files. WebView2 always keeps a few, even
     /// when incognito, and by default puts them next to the program; give a
-    /// folder the app owns. Elsewhere it holds the site data of a webview
-    /// that is not incognito.
+    /// folder the app owns. On Linux it holds the site data of a webview
+    /// that is not incognito. macOS does not use it: WebKit keeps an app's
+    /// site data where the system puts it.
     pub fn data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.data_dir = Some(dir.into());
         self
@@ -284,7 +287,7 @@ impl Hooks {
 pub(crate) fn bridge_script(post: &str) -> String {
     format!(
         r#"(() => {{
-  if (window.wisp) return;
+  if (window !== window.top || window.wisp) return;
   const post = (text) => {post};
   const pending = new Map();
   let next = 0;
@@ -308,6 +311,13 @@ pub(crate) fn bridge_script(post: &str) -> String {
   Object.defineProperty(window, "__wispSettle", {{ value: settle }});
 }})();"#
     )
+}
+
+/// The app's init script, made to run in the top frame only (WebView2 runs
+/// injected scripts in every frame) and as the body of a function, so it
+/// means the same on every engine.
+pub(crate) fn init_script(source: &str) -> String {
+    format!("if (window === window.top) (() => {{\n{source}\n}})();")
 }
 
 /// `id\ncommand\nargs`, as the bridge script sends a call.
