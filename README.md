@@ -92,10 +92,12 @@ page opens the wisp window.
 
 ## Testing
 
-`tests/engine.rs` drives the real engine through wisp's loop: the init
-script runs first, calls resolve and reject, refused navigations do not
-happen, and closing goes through the app. It needs a display; on Linux it
-was run in headless sway (Wayland) and under Xvfb (X11).
+`tests/engine.rs` drives the real engine through wisp's loop, on a page
+served from a loopback port as an app serves its own: the init script runs
+first, calls resolve and reject, refused navigations and windows do not
+happen, a script the app runs reaches the page, and closing goes through
+the app. It needs a display. It passes on Linux in headless sway (Wayland)
+and under Xvfb (X11), and on GitHub's Ubuntu, Windows and macOS runners.
 
 ## License
 
