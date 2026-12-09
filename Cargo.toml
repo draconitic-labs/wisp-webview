@@ -13,7 +13,9 @@ categories = ["gui"]
 # through its C, COM or Objective-C interface: WebKitGTK is loaded at run
 # time, so building needs no development packages.
 [dependencies]
-wisp = { path = "../wisp" }
+# No branch, tag or rev, so an app that names wisp the same way gets the one
+# wisp; Cargo.lock records the commit.
+wisp = { git = "https://github.com/draconitic-labs/wisp" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -5,6 +5,7 @@ version = 4
 [[package]]
 name = "wisp"
 version = "0.1.0"
+source = "git+https://github.com/draconitic-labs/wisp#c9d4a803c7660f61c0c2c98b3fabb722efc50025"
 
 [[package]]
 name = "wisp-webview"

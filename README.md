@@ -17,6 +17,24 @@ side, and the page talks to the app through its ordinary messages.
 
 The only crate it depends on is wisp.
 
+## Add it
+
+```toml
+[dependencies]
+wisp = { git = "https://github.com/draconitic-labs/wisp" }
+wisp-webview = { git = "https://github.com/draconitic-labs/wisp-webview" }
+```
+
+Name wisp as the add-on does, with no branch, tag or rev, so that Cargo
+builds one wisp for both: with two, the add-on's `Proxy` would not be the
+app's. `Cargo.lock` records the commit of each, `--locked` holds a build to
+it, and `cargo update -p wisp -p wisp-webview` moves both.
+
+On Linux the user's system needs WebKitGTK 4.1 and GTK 3 (Debian and Ubuntu:
+`libwebkit2gtk-4.1-0`; Fedora: `webkit2gtk4.1`); a package of the app should
+depend on them, since no tool can find a library loaded at run time. Windows
+10 and 11 have the WebView2 runtime; macOS has WebKit.
+
 ## Use
 
 ```rust,no_run
@@ -77,6 +95,9 @@ page opens the wisp window.
   failed.
 - **Methods**: settle a call, run a script, ask to close (as the close
   button does), close, set the title.
+- **Not yet**: on macOS a page's file input opens nothing, since WKWebView
+  shows a file panel only through a delegate method the add-on does not
+  have. WebKitGTK and WebView2 show their own.
 
 ## The page's boundary
 
