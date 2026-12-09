@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      # The engine the add-on loads, and a display for the engine test. Nothing to build
+      # against: the add-on needs no development packages.
+      - name: WebKitGTK and Xvfb
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-0 xvfb
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      # The engine test skips itself without a display unless this is set, so here a
+      # missing display fails instead of passing quietly.
+      - name: Tests
+        if: runner.os != 'Linux'
+        env:
+          WISP_WEBVIEW_REQUIRE_DISPLAY: '1'
+        run: cargo test
+      - name: Tests, under Xvfb
+        if: runner.os == 'Linux'
+        env:
+          WISP_WEBVIEW_REQUIRE_DISPLAY: '1'
+        run: xvfb-run -a cargo test
