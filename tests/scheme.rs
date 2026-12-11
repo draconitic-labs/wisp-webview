@@ -96,7 +96,7 @@ impl App for Child {
             Event::Closed => cx.quit(),
             Event::Blocked { url } => eprintln!("blocked {url}"),
             Event::Failed(why) => eprintln!("failed {why}"),
-            Event::Loaded { .. } => {}
+            _ => {}
         }
     }
 
