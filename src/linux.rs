@@ -11,9 +11,11 @@
 
 use crate::scheme::{Handler, Request};
 use crate::{Area, Event, Hooks, WebviewOptions, bridge_script, init_script};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
 use std::io;
+use std::os::unix::ffi::OsStringExt;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::thread::ThreadId;
@@ -26,6 +28,8 @@ type Notify = unsafe extern "C" fn(Ptr, Ptr);
 type DestroyNotify = unsafe extern "C" fn(Ptr);
 type SchemeRequest = unsafe extern "C" fn(Ptr, Ptr);
 type AsyncReady = unsafe extern "C" fn(Ptr, Ptr, Ptr);
+type PrinterFunc = unsafe extern "C" fn(Ptr, Ptr) -> GBool;
+type CairoWrite = unsafe extern "C" fn(Ptr, *const u8, c_uint) -> c_int;
 
 const FALSE: GBool = 0;
 const TRUE: GBool = 1;
@@ -38,7 +42,21 @@ const POLICY_NAVIGATION: c_int = 0;
 const POLICY_NEW_WINDOW: c_int = 1;
 const LOAD_FINISHED: c_int = 3;
 const SOUP_MESSAGE_HEADERS_RESPONSE: c_int = 1;
+const GDK_WINDOW_STATE_ICONIFIED: c_uint = 1 << 1;
 const GDK_WINDOW_STATE_FULLSCREEN: c_uint = 1 << 4;
+/// `WEBKIT_SNAPSHOT_REGION_VISIBLE` and `WEBKIT_SNAPSHOT_OPTIONS_NONE`.
+const SNAPSHOT_VISIBLE: c_int = 0;
+const SNAPSHOT_PLAIN: c_int = 0;
+/// `GTK_UNIT_MM`.
+const UNIT_MM: c_int = 3;
+
+/// GLib's `GError`.
+#[repr(C)]
+struct GError {
+    domain: u32,
+    code: c_int,
+    message: *mut c_char,
+}
 
 /// `GdkRectangle`.
 #[repr(C)]
@@ -143,6 +161,12 @@ api! {
         g_set_prgname: fn(*const c_char);
         g_malloc: fn(usize) -> Ptr;
         g_free: fn(Ptr);
+        g_error_free: fn(*mut GError);
+        g_filename_to_uri: fn(*const c_char, *const c_char, *mut *mut GError) -> *mut c_char;
+    }
+    c"libcairo.so.2" {
+        cairo_surface_write_to_png_stream: fn(Ptr, CairoWrite, Ptr) -> c_int;
+        cairo_surface_destroy: fn(Ptr);
     }
     c"libgio-2.0.so.0" {
         g_memory_input_stream_new_from_data: fn(Ptr, isize, Option<DestroyNotify>) -> Ptr;
@@ -193,6 +217,17 @@ api! {
         gtk_window_set_decorated: fn(Ptr, GBool);
         gtk_window_present: fn(Ptr);
         gtk_window_begin_move_drag: fn(Ptr, c_int, c_int, c_int, u32);
+        gtk_enumerate_printers: fn(PrinterFunc, Ptr, Option<DestroyNotify>, GBool);
+        gtk_printer_get_name: fn(Ptr) -> *const c_char;
+        gtk_printer_get_backend: fn(Ptr) -> Ptr;
+        gtk_print_settings_new: fn() -> Ptr;
+        gtk_print_settings_set_printer: fn(Ptr, *const c_char);
+        gtk_print_settings_set: fn(Ptr, *const c_char, *const c_char);
+        gtk_page_setup_new: fn() -> Ptr;
+        gtk_page_setup_set_top_margin: fn(Ptr, f64, c_int);
+        gtk_page_setup_set_right_margin: fn(Ptr, f64, c_int);
+        gtk_page_setup_set_bottom_margin: fn(Ptr, f64, c_int);
+        gtk_page_setup_set_left_margin: fn(Ptr, f64, c_int);
     }
     c"libjavascriptcoregtk-4.1.so.0" {
         jsc_value_is_string: fn(Ptr) -> GBool;
@@ -237,6 +272,12 @@ api! {
         webkit_application_info_set_name: fn(Ptr, *const c_char);
         webkit_application_info_set_version: fn(Ptr, u64, u64, u64);
         webkit_application_info_unref: fn(Ptr);
+        webkit_web_view_get_snapshot: fn(Ptr, c_int, c_int, Ptr, Option<AsyncReady>, Ptr);
+        webkit_web_view_get_snapshot_finish: fn(Ptr, Ptr, *mut *mut GError) -> Ptr;
+        webkit_print_operation_new: fn(Ptr) -> Ptr;
+        webkit_print_operation_set_print_settings: fn(Ptr, Ptr);
+        webkit_print_operation_set_page_setup: fn(Ptr, Ptr);
+        webkit_print_operation_print: fn(Ptr);
     }
 }
 
@@ -619,6 +660,82 @@ impl View {
         self.with_window(|api, w| unsafe { (api.gtk_window_iconify)(w) });
     }
 
+    pub(crate) fn is_minimized(&self) -> bool {
+        // SAFETY: a live GdkWindow.
+        self.shared.gdk_window().is_some_and(|g| unsafe { (self.shared.api.gdk_window_get_state)(g) } & GDK_WINDOW_STATE_ICONIFIED != 0)
+    }
+
+    pub(crate) fn snapshot(&self, id: u64) {
+        let view = self.shared.view.get();
+        if view.is_null() {
+            self.shared.hooks.emit(Event::Snapshot { id, png: Err(CLOSED.into()) });
+            return;
+        }
+        let job = Box::into_raw(Box::new(Job { shared: Rc::clone(&self.shared), id, failure: RefCell::new(None) }));
+        // SAFETY: a live view; `on_snapshot` takes back the box, once, when
+        // the snapshot is done or has failed.
+        unsafe { (self.shared.api.webkit_web_view_get_snapshot)(view, SNAPSHOT_VISIBLE, SNAPSHOT_PLAIN, std::ptr::null_mut(), Some(on_snapshot), job as Ptr) };
+    }
+
+    pub(crate) fn print_to_pdf(&self, id: u64, path: &Path, margins: [f64; 4]) {
+        if let Err(message) = self.print(id, path, margins) {
+            self.shared.hooks.emit(Event::Printed { id, result: Err(message) });
+        }
+    }
+
+    /// Start printing, or say why it cannot start.
+    fn print(&self, id: u64, path: &Path, [top, right, bottom, left]: [f64; 4]) -> Result<(), String> {
+        let api = self.shared.api;
+        let view = self.shared.view.get();
+        if view.is_null() {
+            return Err(CLOSED.into());
+        }
+        let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+        let path = CString::new(path.into_os_string().into_vec()).map_err(|_| "a path with a NUL character".to_string())?;
+        let mut error = std::ptr::null_mut();
+        // SAFETY: an absolute, NUL-terminated path and an error slot.
+        let uri = unsafe { (api.g_filename_to_uri)(path.as_ptr(), std::ptr::null(), &mut error) };
+        if uri.is_null() {
+            // SAFETY: set when the call fails.
+            return Err(unsafe { take_error(api, error) });
+        }
+        // SAFETY: GLib's string, copied, then freed.
+        let uri = unsafe {
+            let copied = CString::from(CStr::from_ptr(uri));
+            (api.g_free)(uri as Ptr);
+            copied
+        };
+        let printer = file_printer(api).ok_or("GTK's \"Print to File\" printer is not there, so nothing was printed")?;
+        let printer = CString::new(printer).map_err(|_| "a printer name with a NUL character".to_string())?;
+        let job = Rc::new(Job { shared: Rc::clone(&self.shared), id, failure: RefCell::new(None) });
+        // SAFETY: new objects, set with NUL-terminated strings GTK copies; the
+        // operation takes its own references to the settings and the page
+        // setup, and WebKit keeps the operation alive until it finishes, so
+        // each is released here. The handlers each hold one reference to the
+        // job, which GLib releases with them.
+        unsafe {
+            let settings = (api.gtk_print_settings_new)();
+            (api.gtk_print_settings_set_printer)(settings, printer.as_ptr());
+            (api.gtk_print_settings_set)(settings, c"output-file-format".as_ptr(), c"pdf".as_ptr());
+            (api.gtk_print_settings_set)(settings, c"output-uri".as_ptr(), uri.as_ptr());
+            let setup = (api.gtk_page_setup_new)();
+            (api.gtk_page_setup_set_top_margin)(setup, top, UNIT_MM);
+            (api.gtk_page_setup_set_right_margin)(setup, right, UNIT_MM);
+            (api.gtk_page_setup_set_bottom_margin)(setup, bottom, UNIT_MM);
+            (api.gtk_page_setup_set_left_margin)(setup, left, UNIT_MM);
+            let operation = (api.webkit_print_operation_new)(view);
+            (api.webkit_print_operation_set_print_settings)(operation, settings);
+            (api.webkit_print_operation_set_page_setup)(operation, setup);
+            (api.g_object_unref)(settings);
+            (api.g_object_unref)(setup);
+            connect_job(api, &job, operation, c"failed", on_print_failed as *const ());
+            connect_job(api, &job, operation, c"finished", on_print_finished as *const ());
+            (api.webkit_print_operation_print)(operation);
+            (api.g_object_unref)(operation);
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_always_on_top(&self, on: bool) {
         // SAFETY: a live window.
         self.with_window(|api, w| unsafe { (api.gtk_window_set_keep_above)(w, GBool::from(on)) });
@@ -730,6 +847,130 @@ unsafe fn copy(s: *const c_char) -> String {
     }
     // SAFETY: as the caller vouches, and not null.
     unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned()
+}
+
+const CLOSED: &str = "the window is closed";
+
+/// A snapshot or a print under way: whom to tell, and what went wrong.
+struct Job {
+    shared: Rc<Shared>,
+    id: u64,
+    failure: RefCell<Option<String>>,
+}
+
+/// Connect a print operation's `signal` to `handler`, with a reference to
+/// `job` as its data, released when the handler goes with the operation.
+///
+/// # Safety
+/// `object` is a live print operation, and `handler` has the signal's
+/// signature with `Job` data.
+unsafe fn connect_job(api: &Api, job: &Rc<Job>, object: Ptr, signal: &CStr, handler: *const ()) {
+    unsafe extern "C" fn release(data: Ptr, _closure: Ptr) {
+        // SAFETY: the reference `connect_job` leaked, released once.
+        drop(unsafe { Rc::from_raw(data as *const Job) });
+    }
+    let data = Rc::into_raw(Rc::clone(job)) as Ptr;
+    // SAFETY: as the caller vouches; GLib calls `release` exactly once.
+    unsafe { (api.g_signal_connect_data)(object, signal.as_ptr(), handler as Ptr, data, Some(release), 0) };
+}
+
+/// A GError's message; the error is freed.
+///
+/// # Safety
+/// `error` is null or a GError the caller owns.
+unsafe fn take_error(api: &Api, error: *mut GError) -> String {
+    if error.is_null() {
+        return "failed, with no reason given".into();
+    }
+    // SAFETY: as the caller vouches; the message is NUL-terminated.
+    unsafe {
+        let message = copy((*error).message);
+        (api.g_error_free)(error);
+        message
+    }
+}
+
+/// The name of GTK's "Print to File" printer: the one from GTK's file
+/// backend, whatever the language calls it. Listing waits for every backend
+/// to answer, so this can take a moment.
+fn file_printer(api: &Api) -> Option<String> {
+    struct Search<'a> {
+        api: &'a Api,
+        found: Option<String>,
+    }
+    unsafe extern "C" fn each(printer: Ptr, data: Ptr) -> GBool {
+        // SAFETY: `data` is the Search below, which outlives the listing
+        // (it waits); `printer` is a live GtkPrinter.
+        unsafe {
+            let search = &mut *(data as *mut Search);
+            let backend = (search.api.gtk_printer_get_backend)(printer);
+            if !backend.is_null() && copy((search.api.g_type_name_from_instance)(backend)) == "GtkPrintBackendFile" {
+                search.found = Some(copy((search.api.gtk_printer_get_name)(printer)));
+                return TRUE;
+            }
+        }
+        FALSE
+    }
+    let mut search = Search { api, found: None };
+    // SAFETY: waiting (the last argument), so the listing ends before
+    // `search` goes; GTK has started.
+    unsafe { (api.gtk_enumerate_printers)(each, &mut search as *mut Search as Ptr, None, TRUE) };
+    search.found.filter(|name| !name.is_empty())
+}
+
+unsafe extern "C" fn on_snapshot(view: Ptr, result: Ptr, data: Ptr) {
+    // SAFETY: the box `snapshot` leaked for this call, taken back once.
+    let job = unsafe { Box::from_raw(data as *mut Job) };
+    let api = job.shared.api;
+    let mut error = std::ptr::null_mut();
+    // SAFETY: the view and result GIO gives this callback, and an error slot.
+    let surface = unsafe { (api.webkit_web_view_get_snapshot_finish)(view, result, &mut error) };
+    let png = if surface.is_null() {
+        // SAFETY: set when the call fails.
+        Err(unsafe { take_error(api, error) })
+    } else {
+        // SAFETY: the surface WebKit made, released once encoded.
+        unsafe {
+            let png = encode_png(api, surface);
+            (api.cairo_surface_destroy)(surface);
+            png
+        }
+    };
+    job.shared.hooks.emit(Event::Snapshot { id: job.id, png });
+}
+
+/// A cairo surface as PNG bytes.
+///
+/// # Safety
+/// `surface` is a live cairo surface.
+unsafe fn encode_png(api: &Api, surface: Ptr) -> Result<Vec<u8>, String> {
+    unsafe extern "C" fn append(out: Ptr, data: *const u8, length: c_uint) -> c_int {
+        // SAFETY: `out` is the Vec below; cairo passes `length` readable bytes.
+        unsafe { (*(out as *mut Vec<u8>)).extend_from_slice(std::slice::from_raw_parts(data, length as usize)) };
+        0
+    }
+    let mut out = Vec::new();
+    // SAFETY: as the caller vouches; `out` outlives the call, which writes
+    // through `append` only while it runs.
+    let status = unsafe { (api.cairo_surface_write_to_png_stream)(surface, append, &mut out as *mut Vec<u8> as Ptr) };
+    if status == 0 { Ok(out) } else { Err(format!("cairo could not write the image (status {status})")) }
+}
+
+unsafe extern "C" fn on_print_failed(_operation: Ptr, error: *mut GError, data: Ptr) {
+    // SAFETY: connected with Job data; WebKit owns `error`, so it is read,
+    // not freed.
+    unsafe {
+        let job = &*(data as *const Job);
+        let message = if error.is_null() { "printing failed".into() } else { copy((*error).message) };
+        job.failure.replace(Some(message));
+    }
+}
+
+unsafe extern "C" fn on_print_finished(_operation: Ptr, data: Ptr) {
+    // SAFETY: connected with Job data.
+    let job = unsafe { &*(data as *const Job) };
+    let result = job.failure.take().map_or(Ok(()), Err);
+    job.shared.hooks.emit(Event::Printed { id: job.id, result });
 }
 
 unsafe extern "C" fn on_delete(_window: Ptr, _event: Ptr, data: Ptr) -> GBool {
