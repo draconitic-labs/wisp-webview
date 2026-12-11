@@ -119,8 +119,10 @@ and `https` addresses, so on Windows it is `http://viewer.localhost/`;
   the program name, Wayland app id and X11 window class, which desktops
   match to the launcher), a script that runs before the page's own on every
   load, incognito (nothing kept between runs), a folder for the engine's
-  files, developer tools, the app's schemes, no system title bar, always on
-  top, and the colour behind the page.
+  files, developer tools, the app's schemes (answered in the handler, or
+  later from any thread with `scheme_async`, so a slow read does not hold
+  up the window), no system title bar, always on top, and the colour
+  behind the page.
 - **Events**, delivered as the app's messages: close requested (the close
   button, or the page's `window.close()`), closed, a call from the page, a
   page loaded, a navigation blocked, the engine failed, the window moved,
@@ -185,6 +187,9 @@ manager (X11), and on GitHub's Ubuntu, Windows and macOS runners.
   minimize, with the Moved and Resized events, for a window without a
   title bar. Fullscreen and maximize are checked where a window manager
   runs (`WISP_WEBVIEW_WINDOW_MANAGER=1`).
+- `tests/scheme_async.rs`: a scheme answered later, from other threads,
+  while the window's loop goes on (Linux); a dropped responder answers
+  with a 500.
 - `tests/capture.rs`: a snapshot is a PNG of the window's size with the
   page in it, and the page prints to a one-page PDF by its print rules
   (Linux); elsewhere both say they are not there yet.

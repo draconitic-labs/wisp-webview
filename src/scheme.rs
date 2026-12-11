@@ -101,11 +101,65 @@ impl Response {
 /// How an app answers its scheme.
 pub(crate) type Handler = Rc<dyn Fn(&Request) -> Response>;
 
+/// How an app answers its scheme later: see
+/// [`WebviewOptions::scheme_async`](crate::WebviewOptions::scheme_async).
+pub(crate) type Later = Rc<dyn Fn(Request, Responder)>;
+
 /// A scheme and the app's handler for it.
 #[derive(Clone)]
 pub(crate) struct Scheme {
     pub(crate) name: String,
     pub(crate) handler: Handler,
+    /// Set for a scheme answered later, which the Linux backend serves
+    /// without waiting; elsewhere `handler` waits for its answer.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) later: Option<Later>,
+}
+
+/// The answer to one request, given later, from any thread: see
+/// [`WebviewOptions::scheme_async`](crate::WebviewOptions::scheme_async).
+/// Dropping it unanswered answers with a 500.
+pub struct Responder {
+    send: Option<Box<dyn FnOnce(Response) + Send>>,
+}
+
+impl Responder {
+    pub(crate) fn new(send: impl FnOnce(Response) + Send + 'static) -> Responder {
+        Responder { send: Some(Box::new(send)) }
+    }
+
+    /// Answer the request.
+    pub fn respond(mut self, response: Response) {
+        if let Some(send) = self.send.take() {
+            send(response);
+        }
+    }
+}
+
+impl Drop for Responder {
+    fn drop(&mut self) {
+        if let Some(send) = self.send.take() {
+            send(Response::new(500, "text/plain; charset=utf-8", "the app gave no answer"));
+        }
+    }
+}
+
+impl fmt::Debug for Responder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Responder").field("answered", &self.send.is_none()).finish()
+    }
+}
+
+/// `later` as a handler that waits for its answer, for a backend that
+/// answers in the handler.
+pub(crate) fn waiting(later: Later) -> Handler {
+    Rc::new(move |request: &Request| {
+        let (send, answer) = std::sync::mpsc::channel();
+        later(request.clone(), Responder::new(move |response| {
+            let _ = send.send(response);
+        }));
+        answer.recv().unwrap_or_else(|_| Response::new(500, "text/plain; charset=utf-8", "the app gave no answer"))
+    })
 }
 
 impl fmt::Debug for Scheme {
