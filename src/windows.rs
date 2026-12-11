@@ -978,6 +978,19 @@ impl View {
         }
     }
 
+    pub(crate) fn is_minimized(&self) -> bool {
+        // SAFETY: a value call on a live window.
+        self.hwnd().is_some_and(|h| unsafe { IsIconic(h) } != FALSE)
+    }
+
+    pub(crate) fn snapshot(&self, id: u64) {
+        self.shared.hooks.emit(Event::Snapshot { id, png: Err(crate::NOT_YET.into()) });
+    }
+
+    pub(crate) fn print_to_pdf(&self, id: u64, _path: &std::path::Path, _margins: [f64; 4]) {
+        self.shared.hooks.emit(Event::Printed { id, result: Err(crate::NOT_YET.into()) });
+    }
+
     pub(crate) fn set_always_on_top(&self, on: bool) {
         if let Some(hwnd) = self.hwnd() {
             // SAFETY: value arguments on a live window.
