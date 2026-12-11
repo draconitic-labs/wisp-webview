@@ -124,19 +124,27 @@ and `https` addresses, so on Windows it is `http://viewer.localhost/`;
 - **Events**, delivered as the app's messages: close requested (the close
   button, or the page's `window.close()`), closed, a call from the page, a
   page loaded, a navigation blocked, the engine failed, the window moved,
-  and the page area resized. More kinds may come, so a `match` needs a `_`
-  arm.
+  the page area resized, a snapshot taken and a print finished. More kinds
+  may come, so a `match` needs a `_` arm.
 - **Methods**: settle a call, run a script, ask to close (as the close
   button does), close, set the title; get and set the size and position,
   set the minimum size, fullscreen, maximize, minimize, always on top,
   bring to the front, move with the pointer (`start_drag`, for a page that
-  draws its own title bar), the scale and the screen's work area.
+  draws its own title bar), the scale and the screen's work area, and
+  whether the window is minimized.
+- **Snapshot and print** (Linux for now): `snapshot` takes the page as the
+  window shows it, as a PNG, whatever covers the window; `print_to_pdf`
+  writes the page to a PDF file, laid out by its print rules, with the
+  margins given, through GTK's "Print to File" printer only, so nothing
+  reaches a real printer. Each answers with an event carrying the app's id.
+  On Windows and macOS those events say it is not there yet.
 - **File inputs** open the system's chooser on all three: WebKitGTK and
   WebView2 show their own, and on macOS the add-on shows the open panel,
   with several files or folders as the input asks.
 - **Wayland** lets no app place its windows or learn where they are, so
   there `position` is `None`, `set_position` does nothing and no `Moved`
-  arrives.
+  arrives. Nor does it say when a window is minimized, so there
+  `is_minimized` is false.
 
 ## The page's boundary
 
@@ -177,6 +185,9 @@ manager (X11), and on GitHub's Ubuntu, Windows and macOS runners.
   minimize, with the Moved and Resized events, for a window without a
   title bar. Fullscreen and maximize are checked where a window manager
   runs (`WISP_WEBVIEW_WINDOW_MANAGER=1`).
+- `tests/capture.rs`: a snapshot is a PNG of the window's size with the
+  page in it, and the page prints to a one-page PDF by its print rules
+  (Linux); elsewhere both say they are not there yet.
 - `tests/file_input.rs` (macOS): a real click opens the open panel, Escape
   cancels it and the page hears the cancel, then a file chosen by its path
   reaches the page with its content.

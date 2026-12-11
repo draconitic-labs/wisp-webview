@@ -67,8 +67,12 @@ use windows as platform;
 pub mod scheme;
 
 use scheme::Scheme;
+
+/// What snapshot and print_to_pdf report where they are not built yet.
+#[cfg(not(target_os = "linux"))]
+pub(crate) const NOT_YET: &str = "wisp-webview does not do this on this platform yet";
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wisp::Proxy;
 
@@ -252,6 +256,21 @@ pub enum Event {
         /// The height.
         height: f64,
     },
+    /// What [`Webview::snapshot`] took: the page as a PNG image, or why
+    /// there is none.
+    Snapshot {
+        /// The id the app gave.
+        id: u64,
+        /// The image, PNG-encoded.
+        png: Result<Vec<u8>, String>,
+    },
+    /// How [`Webview::print_to_pdf`] ended.
+    Printed {
+        /// The id the app gave.
+        id: u64,
+        /// `Ok` once the file is written.
+        result: Result<(), String>,
+    },
 }
 
 /// A call from the page: `wisp.invoke(command, args)`.
@@ -373,6 +392,28 @@ impl Webview {
     /// Minimize the window.
     pub fn minimize(&self) {
         self.view.minimize();
+    }
+
+    /// Whether the window is minimized. Wayland does not tell apps, so
+    /// there this is always false.
+    pub fn is_minimized(&self) -> bool {
+        self.view.is_minimized()
+    }
+
+    /// Take a picture of the page as the window shows it, whatever covers
+    /// the window. It comes as [`Event::Snapshot`] with this `id`. A
+    /// minimized window's page may not be drawn, so its picture can be
+    /// stale. Linux only for now: elsewhere that event says so.
+    pub fn snapshot(&self, id: u64) {
+        self.view.snapshot(id);
+    }
+
+    /// Print the page to a PDF file at `path`, laid out by its print style
+    /// rules, with these margins in millimetres: top, right, bottom, left.
+    /// Nothing goes to a printer. How it ends comes as [`Event::Printed`]
+    /// with this `id`. Linux only for now: elsewhere that event says so.
+    pub fn print_to_pdf(&self, id: u64, path: &Path, margins: [f64; 4]) {
+        self.view.print_to_pdf(id, path, margins);
     }
 
     /// Keep the window above others, or stop.
