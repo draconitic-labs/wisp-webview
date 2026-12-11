@@ -171,7 +171,19 @@ impl WebviewOptions {
     /// The navigation policy still decides whether the window may show the
     /// scheme's pages, and `wisp.invoke` answers them only when it does.
     pub fn scheme(mut self, name: impl Into<String>, handler: impl Fn(&scheme::Request) -> scheme::Response + 'static) -> Self {
-        self.schemes.push(Scheme { name: name.into(), handler: Rc::new(handler) });
+        self.schemes.push(Scheme { name: name.into(), handler: Rc::new(handler), later: None });
+        self
+    }
+
+    /// As [`scheme`](Self::scheme), for answers that take time, such as
+    /// files read from a slow disk: `handler` gets each request with a
+    /// [`scheme::Responder`], which may go to another thread and answer
+    /// from there. On Linux the window goes on meanwhile. On Windows and
+    /// macOS, for now, the window waits for the answer, so the handler must
+    /// not need the window's thread to give it.
+    pub fn scheme_async(mut self, name: impl Into<String>, handler: impl Fn(scheme::Request, scheme::Responder) + 'static) -> Self {
+        let later: scheme::Later = Rc::new(handler);
+        self.schemes.push(Scheme { name: name.into(), handler: scheme::waiting(later.clone()), later: Some(later) });
         self
     }
     /// Whether the system draws the window's title bar and frame. Without
