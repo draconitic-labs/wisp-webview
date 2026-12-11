@@ -154,7 +154,7 @@ and `https` addresses, so on Windows it is `http://viewer.localhost/`;
 
 On Linux an app can be driven through WebDriver, as a browser is, for its
 own interface tests. Start it from `WebKitWebDriver` (Fedora:
-`webkitgtk6.0`; Debian and Ubuntu: `webkit2gtk-driver`) with
+`webkitgtk6.0`; Ubuntu 26.04: `webkitgtk-webdriver`) with
 `WISP_WEBVIEW_AUTOMATION=1` in the environment and `browserName`
 `wisp-webview`; the webview then hands its page to the session. Without
 that variable nothing changes. `ci/webdriver.py` drives `examples/hello`
