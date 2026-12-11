@@ -9,7 +9,8 @@
 //! Signatures are those of the headers of WebKitGTK 2.54 (API 4.1), GTK
 //! 3.24 and GLib 2.86.
 
-use crate::{Event, Hooks, WebviewOptions, bridge_script, init_script};
+use crate::scheme::{Handler, Request};
+use crate::{Area, Event, Hooks, WebviewOptions, bridge_script, init_script};
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
 use std::io;
@@ -22,6 +23,8 @@ use wisp::ext::{LoopSource, PollFd, add_loop_source};
 type Ptr = *mut c_void;
 type GBool = c_int;
 type Notify = unsafe extern "C" fn(Ptr, Ptr);
+type DestroyNotify = unsafe extern "C" fn(Ptr);
+type SchemeRequest = unsafe extern "C" fn(Ptr, Ptr);
 type AsyncReady = unsafe extern "C" fn(Ptr, Ptr, Ptr);
 
 const FALSE: GBool = 0;
@@ -34,6 +37,27 @@ const INJECT_AT_DOCUMENT_START: c_int = 0;
 const POLICY_NAVIGATION: c_int = 0;
 const POLICY_NEW_WINDOW: c_int = 1;
 const LOAD_FINISHED: c_int = 3;
+const SOUP_MESSAGE_HEADERS_RESPONSE: c_int = 1;
+const GDK_WINDOW_STATE_FULLSCREEN: c_uint = 1 << 4;
+
+/// `GdkRectangle`.
+#[repr(C)]
+#[derive(Default)]
+struct GdkRect {
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+}
+
+/// `GdkRGBA`.
+#[repr(C)]
+struct GdkRgba {
+    red: f64,
+    green: f64,
+    blue: f64,
+    alpha: f64,
+}
 
 unsafe extern "C" {
     fn dlopen(file: *const c_char, mode: c_int) -> Ptr;
@@ -117,14 +141,30 @@ api! {
         g_main_context_check: fn(Ptr, c_int, *mut PollFd, c_int) -> GBool;
         g_main_context_dispatch: fn(Ptr);
         g_set_prgname: fn(*const c_char);
+        g_malloc: fn(usize) -> Ptr;
         g_free: fn(Ptr);
+    }
+    c"libgio-2.0.so.0" {
+        g_memory_input_stream_new_from_data: fn(Ptr, isize, Option<DestroyNotify>) -> Ptr;
+    }
+    c"libsoup-3.0.so.0" {
+        soup_message_headers_new: fn(c_int) -> Ptr;
+        soup_message_headers_append: fn(Ptr, *const c_char, *const c_char);
     }
     c"libgobject-2.0.so.0" {
         g_signal_connect_data: fn(Ptr, *const c_char, Ptr, Ptr, Option<Notify>, c_uint) -> c_ulong;
         g_object_unref: fn(Ptr);
+        g_type_name_from_instance: fn(Ptr) -> *const c_char;
     }
     c"libgdk-3.so.0" {
         gdk_set_program_class: fn(*const c_char);
+        gdk_window_get_state: fn(Ptr) -> c_uint;
+        gdk_display_get_default: fn() -> Ptr;
+        gdk_display_get_default_seat: fn(Ptr) -> Ptr;
+        gdk_seat_get_pointer: fn(Ptr) -> Ptr;
+        gdk_device_get_position: fn(Ptr, *mut Ptr, *mut c_int, *mut c_int);
+        gdk_display_get_monitor_at_window: fn(Ptr, Ptr) -> Ptr;
+        gdk_monitor_get_workarea: fn(Ptr, *mut GdkRect);
     }
     c"libgtk-3.so.0" {
         gtk_init_check: fn(*mut c_int, *mut Ptr) -> GBool;
@@ -137,6 +177,22 @@ api! {
         gtk_widget_show_all: fn(Ptr);
         gtk_widget_grab_focus: fn(Ptr);
         gtk_widget_destroy: fn(Ptr);
+        gtk_widget_get_window: fn(Ptr) -> Ptr;
+        gtk_widget_get_scale_factor: fn(Ptr) -> c_int;
+        gtk_window_resize: fn(Ptr, c_int, c_int);
+        gtk_window_get_size: fn(Ptr, *mut c_int, *mut c_int);
+        gtk_window_move: fn(Ptr, c_int, c_int);
+        gtk_window_get_position: fn(Ptr, *mut c_int, *mut c_int);
+        gtk_window_fullscreen: fn(Ptr);
+        gtk_window_unfullscreen: fn(Ptr);
+        gtk_window_maximize: fn(Ptr);
+        gtk_window_unmaximize: fn(Ptr);
+        gtk_window_is_maximized: fn(Ptr) -> GBool;
+        gtk_window_iconify: fn(Ptr);
+        gtk_window_set_keep_above: fn(Ptr, GBool);
+        gtk_window_set_decorated: fn(Ptr, GBool);
+        gtk_window_present: fn(Ptr);
+        gtk_window_begin_move_drag: fn(Ptr, c_int, c_int, c_int, u32);
     }
     c"libjavascriptcoregtk-4.1.so.0" {
         jsc_value_is_string: fn(Ptr) -> GBool;
@@ -149,6 +205,7 @@ api! {
         webkit_web_view_new_with_context: fn(Ptr) -> Ptr;
         webkit_web_view_get_user_content_manager: fn(Ptr) -> Ptr;
         webkit_web_view_get_settings: fn(Ptr) -> Ptr;
+        webkit_web_view_get_context: fn(Ptr) -> Ptr;
         webkit_web_view_load_uri: fn(Ptr, *const c_char);
         webkit_web_view_get_uri: fn(Ptr) -> *const c_char;
         webkit_settings_set_enable_developer_extras: fn(Ptr, GBool);
@@ -161,12 +218,40 @@ api! {
         webkit_navigation_action_get_request: fn(Ptr) -> Ptr;
         webkit_uri_request_get_uri: fn(Ptr) -> *const c_char;
         webkit_policy_decision_ignore: fn(Ptr);
+        webkit_web_context_register_uri_scheme: fn(Ptr, *const c_char, SchemeRequest, Ptr, Option<DestroyNotify>);
+        webkit_web_context_get_security_manager: fn(Ptr) -> Ptr;
+        webkit_security_manager_register_uri_scheme_as_secure: fn(Ptr, *const c_char);
+        webkit_security_manager_register_uri_scheme_as_cors_enabled: fn(Ptr, *const c_char);
+        webkit_uri_scheme_request_get_uri: fn(Ptr) -> *const c_char;
+        webkit_uri_scheme_request_get_http_method: fn(Ptr) -> *const c_char;
+        webkit_uri_scheme_request_finish_with_response: fn(Ptr, Ptr);
+        webkit_uri_scheme_response_new: fn(Ptr, i64) -> Ptr;
+        webkit_uri_scheme_response_set_status: fn(Ptr, c_uint, *const c_char);
+        webkit_uri_scheme_response_set_content_type: fn(Ptr, *const c_char);
+        webkit_uri_scheme_response_set_http_headers: fn(Ptr, Ptr);
+        webkit_web_view_set_background_color: fn(Ptr, *const GdkRgba);
+        webkit_web_view_get_type: fn() -> usize;
+        webkit_web_context_set_automation_allowed: fn(Ptr, GBool);
+        webkit_automation_session_set_application_info: fn(Ptr, Ptr);
+        webkit_application_info_new: fn() -> Ptr;
+        webkit_application_info_set_name: fn(Ptr, *const c_char);
+        webkit_application_info_set_version: fn(Ptr, u64, u64, u64);
+        webkit_application_info_unref: fn(Ptr);
     }
 }
 
 /// `webkit_website_data_manager_new`, which takes property names and values
 /// and a terminating null.
 type DataManagerNew = unsafe extern "C" fn(*const c_char, ...) -> Ptr;
+
+/// `g_object_new`: a type, then property names and values, then a null.
+type ObjectNew = unsafe extern "C" fn(usize, *const c_char, ...) -> Ptr;
+
+/// Whether this run lets a WebDriver client drive the page: set
+/// `WISP_WEBVIEW_AUTOMATION=1` and start the app from WebKitWebDriver.
+fn automation() -> bool {
+    std::env::var_os("WISP_WEBVIEW_AUTOMATION").is_some_and(|v| v == "1")
+}
 
 /// The loaded libraries, or why they could not be loaded.
 fn api() -> io::Result<&'static Api> {
@@ -266,6 +351,54 @@ struct Shared {
     /// Null once the window is destroyed.
     window: Cell<Ptr>,
     view: Cell<Ptr>,
+    /// What the last Moved and Resized said, so each says only a change.
+    position: Cell<Option<(c_int, c_int)>>,
+    size: Cell<(c_int, c_int)>,
+}
+
+impl Shared {
+    /// The window, if it is still open.
+    fn window(&self) -> Option<Ptr> {
+        let window = self.window.get();
+        (!window.is_null()).then_some(window)
+    }
+
+    /// The window's GdkWindow, once it is shown.
+    fn gdk_window(&self) -> Option<Ptr> {
+        // SAFETY: a live GtkWindow.
+        self.window().map(|w| unsafe { (self.api.gtk_widget_get_window)(w) }).filter(|g| !g.is_null())
+    }
+
+    /// Where the window is, unless the display is Wayland's, which does not
+    /// say.
+    fn position(&self) -> Option<(c_int, c_int)> {
+        let window = self.window()?;
+        if wayland(self.api) {
+            return None;
+        }
+        let (mut x, mut y) = (0, 0);
+        // SAFETY: a live window and two slots.
+        unsafe { (self.api.gtk_window_get_position)(window, &mut x, &mut y) };
+        Some((x, y))
+    }
+
+    fn size(&self) -> Option<(c_int, c_int)> {
+        let window = self.window()?;
+        let (mut w, mut h) = (0, 0);
+        // SAFETY: a live window and two slots.
+        unsafe { (self.api.gtk_window_get_size)(window, &mut w, &mut h) };
+        Some((w, h))
+    }
+}
+
+/// Whether GDK is on Wayland.
+fn wayland(api: &Api) -> bool {
+    // SAFETY: GTK has started, so there is a default display, whose type
+    // name is a static string.
+    unsafe {
+        let display = (api.gdk_display_get_default)();
+        !display.is_null() && copy((api.g_type_name_from_instance)(display)).contains("Wayland")
+    }
 }
 
 pub(crate) struct View {
@@ -285,7 +418,7 @@ impl View {
             (false, Some(dir)) => Some((text(&dir.join("data").to_string_lossy())?, text(&dir.join("cache").to_string_lossy())?)),
             _ => None,
         };
-        let px = |v: f64| v.round().clamp(1.0, f64::from(c_int::MAX)) as c_int;
+        let schemes = options.schemes.iter().map(|s| Ok((text(&s.name)?, s.handler.clone()))).collect::<io::Result<Vec<_>>>()?;
 
         // SAFETY: GTK was started on this thread. Every pointer passed is
         // either one GTK or WebKit just returned or a NUL-terminated string
@@ -308,8 +441,29 @@ impl View {
                 // A context of its own, with WebKit's default folders.
                 (api.webkit_web_context_new)()
             };
-            let view = (api.webkit_web_view_new_with_context)(context);
-            (api.g_object_unref)(context);
+            // Before anything loads: the app's schemes, each a secure origin
+            // whose pages may fetch from it.
+            let security = (api.webkit_web_context_get_security_manager)(context);
+            for (name, handler) in schemes {
+                let data = Box::into_raw(Box::new(handler)) as Ptr;
+                (api.webkit_web_context_register_uri_scheme)(context, name.as_ptr(), on_scheme_request, data, Some(drop_handler));
+                (api.webkit_security_manager_register_uri_scheme_as_secure)(security, name.as_ptr());
+                (api.webkit_security_manager_register_uri_scheme_as_cors_enabled)(security, name.as_ptr());
+            }
+            let automated = automation();
+            let view = if automated {
+                // Automation drives only a view made as one it controls.
+                (api.webkit_web_context_set_automation_allowed)(context, TRUE);
+                let gobject = open_library(c"libgobject-2.0.so.0")?;
+                let new = symbol(gobject, c"g_object_new");
+                if new.is_null() {
+                    return Err(io::Error::new(io::ErrorKind::Unsupported, "GObject lacks g_object_new"));
+                }
+                let new: ObjectNew = std::mem::transmute(new);
+                new((api.webkit_web_view_get_type)(), c"web-context".as_ptr(), context, c"is-controlled-by-automation".as_ptr(), TRUE, std::ptr::null::<c_char>())
+            } else {
+                (api.webkit_web_view_new_with_context)(context)
+            };
             let settings = (api.webkit_web_view_get_settings)(view);
             (api.webkit_settings_set_enable_developer_extras)(settings, GBool::from(options.devtools));
 
@@ -328,13 +482,32 @@ impl View {
                 (api.gtk_widget_set_size_request)(view, px(w), px(h));
             }
             (api.gtk_container_add)(window, view);
+            if !options.decorations {
+                (api.gtk_window_set_decorated)(window, FALSE);
+            }
+            if options.always_on_top {
+                (api.gtk_window_set_keep_above)(window, TRUE);
+            }
+            if let Some((x, y)) = options.position {
+                (api.gtk_window_move)(window, x.round() as c_int, y.round() as c_int);
+            }
+            if let Some([r, g, b, a]) = options.background {
+                let c = |v: u8| f64::from(v) / 255.0;
+                (api.webkit_web_view_set_background_color)(view, &GdkRgba { red: c(r), green: c(g), blue: c(b), alpha: c(a) });
+            }
 
-            let shared = Rc::new(Shared { api, hooks, window: Cell::new(window), view: Cell::new(view) });
+            let shared = Rc::new(Shared { api, hooks, window: Cell::new(window), view: Cell::new(view), position: Cell::new(None), size: Cell::new((0, 0)) });
             connect(&shared, window, c"delete-event", on_delete as *const ());
             connect(&shared, window, c"destroy", on_destroy as *const ());
+            connect(&shared, window, c"configure-event", on_configure as *const ());
+            if automated {
+                connect(&shared, (api.webkit_web_view_get_context)(view), c"automation-started", on_automation_started as *const ());
+            }
             connect(&shared, view, c"decide-policy", on_decide_policy as *const ());
             connect(&shared, view, c"load-changed", on_load_changed as *const ());
             connect(&shared, view, c"web-process-terminated", on_terminated as *const ());
+            // The page called window.close(), or an automation session ended.
+            connect(&shared, view, c"close", on_view_close as *const ());
             connect(&shared, content, c"script-message-received::wisp", on_message as *const ());
 
             (api.gtk_widget_show_all)(window);
@@ -387,6 +560,116 @@ impl View {
             unsafe { (self.shared.api.gtk_window_set_title)(window, title.as_ptr()) };
         }
     }
+
+    /// Run `f` with the live window, if it is still open.
+    fn with_window(&self, f: impl FnOnce(&Api, Ptr)) {
+        if let Some(window) = self.shared.window() {
+            f(self.shared.api, window);
+        }
+    }
+
+    pub(crate) fn size(&self) -> Option<(f64, f64)> {
+        self.shared.size().map(|(w, h)| (f64::from(w), f64::from(h)))
+    }
+
+    pub(crate) fn set_size(&self, width: f64, height: f64) {
+        // SAFETY: a live window.
+        self.with_window(|api, w| unsafe { (api.gtk_window_resize)(w, px(width), px(height)) });
+    }
+
+    pub(crate) fn position(&self) -> Option<(f64, f64)> {
+        self.shared.position().map(|(x, y)| (f64::from(x), f64::from(y)))
+    }
+
+    pub(crate) fn set_position(&self, x: f64, y: f64) {
+        // SAFETY: a live window.
+        self.with_window(|api, w| unsafe { (api.gtk_window_move)(w, x.round() as c_int, y.round() as c_int) });
+    }
+
+    pub(crate) fn set_min_size(&self, width: f64, height: f64) {
+        let view = self.shared.view.get();
+        if !view.is_null() {
+            // SAFETY: a live view.
+            unsafe { (self.shared.api.gtk_widget_set_size_request)(view, px(width), px(height)) };
+        }
+    }
+
+    pub(crate) fn set_fullscreen(&self, on: bool) {
+        // SAFETY: a live window.
+        self.with_window(|api, w| unsafe { if on { (api.gtk_window_fullscreen)(w) } else { (api.gtk_window_unfullscreen)(w) } });
+    }
+
+    pub(crate) fn is_fullscreen(&self) -> bool {
+        // SAFETY: a live GdkWindow.
+        self.shared.gdk_window().is_some_and(|g| unsafe { (self.shared.api.gdk_window_get_state)(g) } & GDK_WINDOW_STATE_FULLSCREEN != 0)
+    }
+
+    pub(crate) fn set_maximized(&self, on: bool) {
+        // SAFETY: a live window.
+        self.with_window(|api, w| unsafe { if on { (api.gtk_window_maximize)(w) } else { (api.gtk_window_unmaximize)(w) } });
+    }
+
+    pub(crate) fn is_maximized(&self) -> bool {
+        // SAFETY: a live window.
+        self.shared.window().is_some_and(|w| unsafe { (self.shared.api.gtk_window_is_maximized)(w) } != FALSE)
+    }
+
+    pub(crate) fn minimize(&self) {
+        // SAFETY: a live window.
+        self.with_window(|api, w| unsafe { (api.gtk_window_iconify)(w) });
+    }
+
+    pub(crate) fn set_always_on_top(&self, on: bool) {
+        // SAFETY: a live window.
+        self.with_window(|api, w| unsafe { (api.gtk_window_set_keep_above)(w, GBool::from(on)) });
+    }
+
+    pub(crate) fn focus(&self) {
+        // SAFETY: a live window.
+        self.with_window(|api, w| unsafe { (api.gtk_window_present)(w) });
+    }
+
+    pub(crate) fn start_drag(&self) {
+        // SAFETY: GTK has started, so there is a display with a seat; the
+        // pointer's position is read into the slots, then the drag starts
+        // from it with the first button, as a title bar's would.
+        self.with_window(|api, w| unsafe {
+            let seat = (api.gdk_display_get_default_seat)((api.gdk_display_get_default)());
+            let pointer = if seat.is_null() { std::ptr::null_mut() } else { (api.gdk_seat_get_pointer)(seat) };
+            if pointer.is_null() {
+                return;
+            }
+            let (mut x, mut y) = (0, 0);
+            (api.gdk_device_get_position)(pointer, std::ptr::null_mut(), &mut x, &mut y);
+            (api.gtk_window_begin_move_drag)(w, 1, x, y, 0);
+        });
+    }
+
+    pub(crate) fn scale_factor(&self) -> f64 {
+        // SAFETY: a live window.
+        self.shared.window().map_or(1.0, |w| f64::from(unsafe { (self.shared.api.gtk_widget_get_scale_factor)(w) }.max(1)))
+    }
+
+    pub(crate) fn work_area(&self) -> Option<Area> {
+        let api = self.shared.api;
+        let window = self.shared.gdk_window()?;
+        // SAFETY: GTK has started; a shown window's monitor, and a slot for
+        // its work area.
+        unsafe {
+            let monitor = (api.gdk_display_get_monitor_at_window)((api.gdk_display_get_default)(), window);
+            if monitor.is_null() {
+                return None;
+            }
+            let mut r = GdkRect::default();
+            (api.gdk_monitor_get_workarea)(monitor, &mut r);
+            Some(Area { x: f64::from(r.x), y: f64::from(r.y), width: f64::from(r.width), height: f64::from(r.height) })
+        }
+    }
+}
+
+/// Logical pixels as GTK's whole ones, at least 1.
+fn px(v: f64) -> c_int {
+    v.round().clamp(1.0, f64::from(c_int::MAX)) as c_int
 }
 
 impl Drop for View {
@@ -410,6 +693,22 @@ unsafe fn connect(shared: &Rc<Shared>, object: Ptr, signal: &CStr, handler: *con
     let data = Rc::into_raw(Rc::clone(shared)) as Ptr;
     // SAFETY: as the caller vouches; GLib calls `release` exactly once.
     unsafe { (shared.api.g_signal_connect_data)(object, signal.as_ptr(), handler as Ptr, data, Some(release), 0) };
+}
+
+/// `connect`, from a handler that has only the `Shared` it was given.
+///
+/// # Safety
+/// As for `connect`; `shared` is held by an `Rc` (every `Shared` is).
+unsafe fn connect_raw(shared: &Shared, object: Ptr, signal: &CStr, handler: *const ()) {
+    // SAFETY: `shared` came from an `Rc`, so taking a further reference to
+    // it from its pointer is sound.
+    let shared = unsafe {
+        let p = shared as *const Shared;
+        Rc::increment_strong_count(p);
+        Rc::from_raw(p)
+    };
+    // SAFETY: as the caller vouches.
+    unsafe { connect(&shared, object, signal, handler) };
 }
 
 /// The `Shared` a handler was connected with.
@@ -440,12 +739,58 @@ unsafe extern "C" fn on_delete(_window: Ptr, _event: Ptr, data: Ptr) -> GBool {
     TRUE
 }
 
+unsafe extern "C" fn on_view_close(_view: Ptr, data: Ptr) {
+    // SAFETY: connected with Shared data.
+    unsafe { shared(data) }.hooks.emit(Event::CloseRequested);
+}
+
 unsafe extern "C" fn on_destroy(_window: Ptr, data: Ptr) {
     // SAFETY: connected with Shared data.
     let shared = unsafe { shared(data) };
     shared.window.set(std::ptr::null_mut());
     shared.view.set(std::ptr::null_mut());
     shared.hooks.emit(Event::Closed);
+}
+
+unsafe extern "C" fn on_automation_started(_context: Ptr, session: Ptr, data: Ptr) {
+    // SAFETY: connected with Shared data; `session` is the new automation
+    // session. It is told the browser's name and version, which WebDriver
+    // clients match as `browserName`, and given this window's view.
+    unsafe {
+        let shared = shared(data);
+        let api = shared.api;
+        let info = (api.webkit_application_info_new)();
+        (api.webkit_application_info_set_name)(info, c"wisp-webview".as_ptr());
+        let v = |s: &str| s.parse::<u64>().unwrap_or(0);
+        (api.webkit_application_info_set_version)(info, v(env!("CARGO_PKG_VERSION_MAJOR")), v(env!("CARGO_PKG_VERSION_MINOR")), v(env!("CARGO_PKG_VERSION_PATCH")));
+        (api.webkit_automation_session_set_application_info)(session, info);
+        (api.webkit_application_info_unref)(info);
+        connect_raw(shared, session, c"create-web-view", on_create_web_view as *const ());
+    }
+}
+
+/// The automation session wants a view to drive: this window's.
+unsafe extern "C" fn on_create_web_view(_session: Ptr, data: Ptr) -> Ptr {
+    // SAFETY: connected with Shared data.
+    unsafe { shared(data) }.view.get()
+}
+
+unsafe extern "C" fn on_configure(_window: Ptr, _event: Ptr, data: Ptr) -> GBool {
+    // SAFETY: connected with Shared data.
+    let shared = unsafe { shared(data) };
+    let position = shared.position();
+    if position.is_some() && position != shared.position.get() {
+        shared.position.set(position);
+        if let Some((x, y)) = position {
+            shared.hooks.emit(Event::Moved { x: f64::from(x), y: f64::from(y) });
+        }
+    }
+    if let Some(size) = shared.size().filter(|&s| s != shared.size.get()) {
+        shared.size.set(size);
+        shared.hooks.emit(Event::Resized { width: f64::from(size.0), height: f64::from(size.1) });
+    }
+    // Not handled: GTK goes on to lay the window out.
+    FALSE
 }
 
 unsafe extern "C" fn on_decide_policy(_view: Ptr, decision: Ptr, kind: c_int, data: Ptr) -> GBool {
@@ -512,5 +857,48 @@ unsafe extern "C" fn on_message(_content: Ptr, result: Ptr, data: Ptr) {
         (api.g_free)(raw as Ptr);
         let page = copy((api.webkit_web_view_get_uri)(view));
         shared.hooks.message(&page, &text);
+    }
+}
+
+unsafe extern "C" fn drop_handler(data: Ptr) {
+    // SAFETY: the box `open` leaked for one scheme, dropped once, when the
+    // context lets the scheme go.
+    drop(unsafe { Box::from_raw(data as *mut Handler) });
+}
+
+unsafe extern "C" fn on_scheme_request(request: Ptr, data: Ptr) {
+    let Ok(api) = api() else { return };
+    // SAFETY: the handler box registered with the scheme, alive while the
+    // context is; `request` is WebKit's live request, answered once below.
+    unsafe {
+        let handler = &*(data as *const Handler);
+        let url = copy((api.webkit_uri_scheme_request_get_uri)(request));
+        let method = copy((api.webkit_uri_scheme_request_get_http_method)(request));
+        let call = std::panic::AssertUnwindSafe(|| handler(&Request::new(&method, &url)));
+        let response = std::panic::catch_unwind(call).unwrap_or_else(|_| crate::scheme::Response::new(500, "text/plain; charset=utf-8", "the app's handler panicked"));
+        let len = response.body.len();
+        // GLib owns the copy and frees it with the stream.
+        let buffer = (api.g_malloc)(len.max(1));
+        std::ptr::copy_nonoverlapping(response.body.as_ptr(), buffer as *mut u8, len);
+        let stream = (api.g_memory_input_stream_new_from_data)(buffer, len as isize, Some(api.g_free));
+        let reply = (api.webkit_uri_scheme_response_new)(stream, len as i64);
+        (api.g_object_unref)(stream);
+        let reason = CString::new(response.reason()).unwrap_or_default();
+        (api.webkit_uri_scheme_response_set_status)(reply, c_uint::from(response.status), reason.as_ptr());
+        if let Ok(kind) = CString::new(response.content_type.as_str()) {
+            (api.webkit_uri_scheme_response_set_content_type)(reply, kind.as_ptr());
+        }
+        if !response.headers.is_empty() {
+            let headers = (api.soup_message_headers_new)(SOUP_MESSAGE_HEADERS_RESPONSE);
+            for (name, value) in &response.headers {
+                if let (Ok(name), Ok(value)) = (CString::new(name.as_str()), CString::new(value.as_str())) {
+                    (api.soup_message_headers_append)(headers, name.as_ptr(), value.as_ptr());
+                }
+            }
+            // The response takes the headers.
+            (api.webkit_uri_scheme_response_set_http_headers)(reply, headers);
+        }
+        (api.webkit_uri_scheme_request_finish_with_response)(request, reply);
+        (api.g_object_unref)(reply);
     }
 }

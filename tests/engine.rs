@@ -99,6 +99,7 @@ impl App for Test {
                 }
             }
             Event::Failed(why) => self.log.push(format!("failed {why}")),
+            _ => {}
         }
     }
 

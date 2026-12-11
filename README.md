@@ -83,21 +83,60 @@ const version = await wisp.invoke("version", null);
 `examples/hello.rs` shows a page and a wisp window together: a button in the
 page opens the wisp window.
 
+## The app's own pages
+
+An app serves its pages itself, under a scheme of its own, with no network
+port: `WebviewOptions::scheme(name, handler)` answers every address of that
+scheme. The origin is the same on every run, so the page's local storage is
+too.
+
+```rust,ignore
+// build.rs: build the `ui` folder into the app
+fn main() { wisp_webview::scheme::embed("ui", "ui_files"); }
+```
+
+```rust,ignore
+use wisp_webview::scheme;
+
+const UI: scheme::Files = include!(concat!(env!("OUT_DIR"), "/ui_files.rs"));
+
+let options = WebviewOptions::new("Viewer", scheme::url("viewer", "/"))
+    .scheme("viewer", scheme::serve(UI, Some("default-src 'self'")));
+let origin = scheme::origin("viewer");
+let allow = move |url: &str| wisp_webview::same_origin(url, &origin);
+```
+
+`scheme::serve` answers `/` with `index.html` and adds the
+`Content-Security-Policy` given. A handler of the app's own can answer
+anything else, such as pictures from the user's files. On Linux and macOS
+the address is `viewer://localhost/`. WebView2 hands an app only `http`
+and `https` addresses, so on Windows it is `http://viewer.localhost/`;
+`scheme::url` and `scheme::origin` give the right one.
+
 ## What a webview does
 
-- **Options**: title, size and minimum size, an app id (on Linux the program
-  name, Wayland app id and X11 window class, which desktops match to the
-  launcher), a script that runs before the page's own on every load,
-  incognito (nothing kept between runs), a folder for the engine's files,
-  and developer tools.
-- **Events**, delivered as the app's messages: close requested, closed, a
-  call from the page, a page loaded, a navigation blocked, the engine
-  failed.
+- **Options**: title, size and minimum size, position, an app id (on Linux
+  the program name, Wayland app id and X11 window class, which desktops
+  match to the launcher), a script that runs before the page's own on every
+  load, incognito (nothing kept between runs), a folder for the engine's
+  files, developer tools, the app's schemes, no system title bar, always on
+  top, and the colour behind the page.
+- **Events**, delivered as the app's messages: close requested (the close
+  button, or the page's `window.close()`), closed, a call from the page, a
+  page loaded, a navigation blocked, the engine failed, the window moved,
+  and the page area resized. More kinds may come, so a `match` needs a `_`
+  arm.
 - **Methods**: settle a call, run a script, ask to close (as the close
-  button does), close, set the title.
-- **Not yet**: on macOS a page's file input opens nothing, since WKWebView
-  shows a file panel only through a delegate method the add-on does not
-  have. WebKitGTK and WebView2 show their own.
+  button does), close, set the title; get and set the size and position,
+  set the minimum size, fullscreen, maximize, minimize, always on top,
+  bring to the front, move with the pointer (`start_drag`, for a page that
+  draws its own title bar), the scale and the screen's work area.
+- **File inputs** open the system's chooser on all three: WebKitGTK and
+  WebView2 show their own, and on macOS the add-on shows the open panel,
+  with several files or folders as the input asks.
+- **Wayland** lets no app place its windows or learn where they are, so
+  there `position` is `None`, `set_position` does nothing and no `Moved`
+  arrives.
 
 ## The page's boundary
 
@@ -111,14 +150,36 @@ page opens the wisp window.
   allows. The page sends a string; it cannot name a native function, only a
   command the app chooses to understand.
 
+## Testing an app's interface
+
+On Linux an app can be driven through WebDriver, as a browser is, for its
+own interface tests. Start it from `WebKitWebDriver` (Fedora:
+`webkitgtk6.0`; Ubuntu 26.04: `webkitgtk-webdriver`) with
+`WISP_WEBVIEW_AUTOMATION=1` in the environment and `browserName`
+`wisp-webview`; the webview then hands its page to the session. Without
+that variable nothing changes. `ci/webdriver.py` drives `examples/hello`
+this way: a WebDriver click goes through `wisp.invoke` to Rust and the
+answer shows in the page.
+
 ## Testing
 
-`tests/engine.rs` drives the real engine through wisp's loop, on a page
-served from a loopback port as an app serves its own: the init script runs
-first, calls resolve and reject, refused navigations and windows do not
-happen, a script the app runs reaches the page, and closing goes through
-the app. It needs a display. It passes on Linux in headless sway (Wayland)
-and under Xvfb (X11), and on GitHub's Ubuntu, Windows and macOS runners.
+All of these drive the real engine through wisp's loop and need a display.
+They pass on Linux in headless sway (Wayland) and under Xvfb with a window
+manager (X11), and on GitHub's Ubuntu, Windows and macOS runners.
+
+- `tests/engine.rs`: the init script runs first, calls resolve and reject,
+  refused navigations and windows do not happen, a script the app runs
+  reaches the page, and closing goes through the app.
+- `tests/scheme.rs`: the page, its script and its data come from the app's
+  scheme; the handler's Content-Security-Policy stops an inline script; a
+  missing file is a 404; and local storage is still there in a second run.
+- `tests/window.rs`: size, position, fullscreen, maximize, always on top and
+  minimize, with the Moved and Resized events, for a window without a
+  title bar. Fullscreen and maximize are checked where a window manager
+  runs (`WISP_WEBVIEW_WINDOW_MANAGER=1`).
+- `tests/file_input.rs` (macOS): a real click opens the open panel, Escape
+  cancels it and the page hears the cancel, then a file chosen by its path
+  reaches the page with its content.
 
 ## License
 

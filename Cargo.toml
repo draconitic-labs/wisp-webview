@@ -1,6 +1,6 @@
 [package]
 name = "wisp-webview"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "An add-on for wisp apps: web content in a window, through the system's own web engine (WebKitGTK, WebView2, WKWebView)."
@@ -26,4 +26,16 @@ undocumented_unsafe_blocks = "warn"
 
 [[test]]
 name = "engine"
+harness = false
+
+[[test]]
+name = "scheme"
+harness = false
+
+[[test]]
+name = "file_input"
+harness = false
+
+[[test]]
+name = "window"
 harness = false

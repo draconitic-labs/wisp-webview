@@ -6,7 +6,11 @@
 //! `cargo run --example hello`
 
 use wisp::prelude::*;
+use wisp_webview::scheme::{self, Files};
 use wisp_webview::{Event, Webview, WebviewOptions};
+
+/// The app's files. A real app builds a folder in with `scheme::embed`.
+static FILES: Files = &[("index.html", PAGE.as_bytes())];
 
 const PAGE: &str = r#"<!doctype html>
 <meta charset="utf-8">
@@ -41,10 +45,15 @@ impl App for Hello {
     type Message = Msg;
 
     fn init(&mut self, cx: &mut Ctx<Msg>) {
-        let url = format!("data:text/html;charset=utf-8,{}", percent_encode(PAGE));
-        let options = WebviewOptions::new("wisp-webview: hello", url).size(720.0, 420.0).app_id("dev.wisp.webview-hello").incognito(true);
-        // This app shows its own page only.
-        let allow = |url: &str| url.starts_with("data:");
+        // The page comes from the app itself, under its own scheme.
+        let options = WebviewOptions::new("wisp-webview: hello", scheme::url("hello", "/"))
+            .size(720.0, 420.0)
+            .app_id("dev.wisp.webview-hello")
+            .incognito(true)
+            .scheme("hello", scheme::serve(FILES, Some("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'")));
+        // This app shows its own pages only.
+        let origin = scheme::origin("hello");
+        let allow = move |url: &str| wisp_webview::same_origin(url, &origin);
         match Webview::open(options, allow, cx.proxy(), Msg::Web) {
             Ok(web) => self.web = Some(web),
             Err(e) => {
@@ -80,7 +89,7 @@ impl App for Hello {
                     Event::CloseRequested => web.close(),
                     Event::Closed => cx.quit(),
                     Event::Failed(why) => eprintln!("hello: {why}"),
-                    Event::Loaded { .. } | Event::Blocked { .. } => {}
+                    _ => {}
                 }
             }
         }
@@ -96,10 +105,6 @@ impl App for Hello {
         }
         true
     }
-}
-
-fn percent_encode(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b".-_~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 fn main() {

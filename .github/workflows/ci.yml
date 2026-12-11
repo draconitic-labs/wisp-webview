@@ -22,7 +22,7 @@ jobs:
       # against: the add-on needs no development packages.
       - name: WebKitGTK and Xvfb
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-0 xvfb
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-0 webkitgtk-webdriver xvfb openbox
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       # The engine test skips itself without a display unless this is set, so here a
@@ -31,9 +31,24 @@ jobs:
         if: runner.os != 'Linux'
         env:
           WISP_WEBVIEW_REQUIRE_DISPLAY: '1'
-        run: cargo test
+          WISP_WEBVIEW_SHOTS: ${{ runner.temp }}/shots
+        shell: bash
+        run: mkdir -p "$WISP_WEBVIEW_SHOTS" && cargo test
+      - name: Screenshots
+        if: always() && runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-shots
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
+      # A window manager, so the window test can check fullscreen and maximize.
       - name: Tests, under Xvfb
         if: runner.os == 'Linux'
         env:
           WISP_WEBVIEW_REQUIRE_DISPLAY: '1'
-        run: xvfb-run -a cargo test
+          WISP_WEBVIEW_WINDOW_MANAGER: '1'
+        run: xvfb-run -a -s '-screen 0 1600x1000x24' sh -c 'openbox & sleep 1; cargo test'
+      # wisp-webview's automation hook, driven as an app's own UI tests would drive it.
+      - name: WebDriver
+        if: runner.os == 'Linux'
+        run: cargo build --example hello && xvfb-run -a python3 ci/webdriver.py target/debug/examples/hello
