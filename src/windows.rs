@@ -15,7 +15,8 @@
 //! that thread, which pass events on to the app through its proxy, so the
 //! app's code never runs inside one.
 
-use crate::{Event, Hooks, WebviewOptions, bridge_script, init_script};
+use crate::scheme::{Handler as SchemeHandler, Request, Response};
+use crate::{Area, Event, Hooks, WebviewOptions, bridge_script, init_script, same_origin};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::io;
@@ -47,6 +48,24 @@ const WM_CLOSE: u32 = 0x0010;
 const WM_GETMINMAXINFO: u32 = 0x0024;
 const WM_DPICHANGED: u32 = 0x02E0;
 const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+/// No title bar, but a frame to resize by and the minimize and maximize
+/// commands: a window whose page draws its own title bar.
+const WS_UNDECORATED: u32 = 0x8000_0000 | 0x0004_0000 | 0x0008_0000 | 0x0002_0000 | 0x0001_0000;
+const WS_POPUP: u32 = 0x8000_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const GWL_STYLE: i32 = -16;
+const SW_MAXIMIZE: i32 = 3;
+const SW_MINIMIZE: i32 = 6;
+const SW_RESTORE: i32 = 9;
+const SIZE_MINIMIZED: usize = 1;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_FRAMECHANGED: u32 = 0x0020;
+const SWP_NOOWNERZORDER: u32 = 0x0200;
+const HWND_TOPMOST: Hwnd = -1;
+const HWND_NOTOPMOST: Hwnd = -2;
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
+const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+const HTCAPTION: usize = 2;
 const CW_USEDEFAULT: i32 = 0x8000_0000_u32 as i32;
 const SW_SHOWNORMAL: i32 = 1;
 const SWP_NOMOVE: u32 = 0x0002;
@@ -67,6 +86,7 @@ const MOVE_FOCUS_PROGRAMMATIC: i32 = 0;
 const BROWSER_PROCESS_EXITED: i32 = 0;
 const RENDER_PROCESS_EXITED: i32 = 1;
 const RUNTIME_INSTALLED: i32 = 0;
+const WEB_RESOURCE_CONTEXT_ALL: i32 = 0;
 /// The stable channel's client in EdgeUpdate's registry keys.
 const STABLE_CLIENT_STATE: &str = r"Software\Microsoft\EdgeUpdate\ClientState\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
 
@@ -84,6 +104,9 @@ const IID_NEW_WINDOW_REQUESTED: Guid = Guid(0xd4c1_85fe, 0xc81c, 0x4989, [0x97, 
 const IID_NAVIGATION_COMPLETED: Guid = Guid(0xd33a_35bf, 0x1c49, 0x4f98, [0x93, 0xab, 0x00, 0x6e, 0x05, 0x33, 0xfe, 0x1c]);
 const IID_PROCESS_FAILED: Guid = Guid(0x79e0_aea4, 0x990b, 0x42d9, [0xaa, 0x1d, 0x0f, 0xcc, 0x2e, 0x5b, 0xc7, 0xf1]);
 const IID_ADD_SCRIPT_COMPLETED: Guid = Guid(0xb993_69f3, 0x9b11, 0x47b5, [0xbc, 0x6f, 0x8e, 0x78, 0x95, 0xfc, 0xea, 0x17]);
+const IID_WINDOW_CLOSE_REQUESTED: Guid = Guid(0x5c19_e9e0, 0x092f, 0x486b, [0xaf, 0xfa, 0xca, 0x82, 0x31, 0x91, 0x30, 0x39]);
+const IID_CONTROLLER2: Guid = Guid(0xc979_903e, 0xd4ca, 0x4228, [0x92, 0xeb, 0x47, 0xee, 0x3f, 0xa9, 0x6e, 0xab]);
+const IID_WEB_RESOURCE_REQUESTED: Guid = Guid(0xab00_b74c, 0x15f1, 0x4646, [0x80, 0xe8, 0xe7, 0x63, 0x41, 0xd2, 0x5d, 0x71]);
 const IID_EXECUTE_SCRIPT_COMPLETED: Guid = Guid(0x4951_1172, 0xcc67, 0x4bca, [0x99, 0x23, 0x13, 0x71, 0x12, 0xf4, 0xc4, 0xcc]);
 
 #[repr(C)]
@@ -100,6 +123,15 @@ struct Rect {
 struct Point {
     x: i32,
     y: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct MonitorInfo {
+    size: u32,
+    monitor: Rect,
+    work: Rect,
+    flags: u32,
 }
 
 #[repr(C)]
@@ -142,6 +174,16 @@ unsafe extern "system" {
     fn AdjustWindowRectExForDpi(rect: *mut Rect, style: u32, menu: Bool, ex: u32, dpi: u32) -> Bool;
     fn LoadCursorW(instance: isize, name: Pcwstr) -> isize;
     fn LoadIconW(instance: isize, name: Pcwstr) -> isize;
+    fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> Bool;
+    fn IsZoomed(hwnd: Hwnd) -> Bool;
+    fn IsIconic(hwnd: Hwnd) -> Bool;
+    fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
+    fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
+    fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> isize;
+    fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> Bool;
+    fn ReleaseCapture() -> Bool;
+    fn GetCursorPos(point: *mut Point) -> Bool;
+    fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
 }
 
 #[link(name = "kernel32")]
@@ -155,6 +197,11 @@ unsafe extern "system" {
 #[link(name = "advapi32")]
 unsafe extern "system" {
     fn RegGetValueW(key: isize, subkey: Pcwstr, value: Pcwstr, flags: u32, kind: *mut u32, data: Ptr, size: *mut u32) -> i32;
+}
+
+#[link(name = "shlwapi")]
+unsafe extern "system" {
+    fn SHCreateMemStream(init: *const u8, len: u32) -> Ptr;
 }
 
 #[link(name = "ole32")]
@@ -183,6 +230,7 @@ struct Unknown {
 struct Environment {
     unknown: Unknown,
     create_controller: unsafe extern "system" fn(Ptr, Hwnd, Ptr) -> Hresult,
+    create_web_resource_response: unsafe extern "system" fn(Ptr, Ptr, i32, Pcwstr, Pcwstr, *mut Ptr) -> Hresult,
 }
 
 /// `ICoreWebView2Environment10`, which carries 2 to 9 before its own.
@@ -192,6 +240,15 @@ struct Environment10 {
     _3: [usize; 17],
     create_controller_options: unsafe extern "system" fn(Ptr, *mut Ptr) -> Hresult,
     create_controller_with_options: unsafe extern "system" fn(Ptr, Hwnd, Ptr, Ptr) -> Hresult,
+}
+
+/// `ICoreWebView2Controller2`, which carries the first's 23 methods.
+#[repr(C)]
+struct Controller2 {
+    unknown: Unknown,
+    _3: [usize; 23],
+    _get_default_background_color: usize,
+    put_default_background_color: unsafe extern "system" fn(Ptr, [u8; 4]) -> Hresult,
 }
 
 /// `ICoreWebView2ControllerOptions`.
@@ -241,6 +298,12 @@ struct WebView {
     add_web_message_received: AddHandler,
     _35: [usize; 9],
     add_new_window_requested: AddHandler,
+    _45: [usize; 10],
+    add_web_resource_requested: AddHandler,
+    _56: [usize; 1],
+    add_web_resource_requested_filter: unsafe extern "system" fn(Ptr, Pcwstr, i32) -> Hresult,
+    _58: [usize; 1],
+    add_window_close_requested: AddHandler,
 }
 
 /// `ICoreWebView2Settings`.
@@ -276,6 +339,24 @@ struct NewWindowArgs {
     get_uri: unsafe extern "system" fn(Ptr, *mut Pwstr) -> Hresult,
     _4: [usize; 2],
     put_handled: unsafe extern "system" fn(Ptr, Bool) -> Hresult,
+}
+
+/// `ICoreWebView2WebResourceRequestedEventArgs`.
+#[repr(C)]
+struct WebResourceRequestedArgs {
+    unknown: Unknown,
+    get_request: unsafe extern "system" fn(Ptr, *mut Ptr) -> Hresult,
+    _4: [usize; 1],
+    put_response: unsafe extern "system" fn(Ptr, Ptr) -> Hresult,
+}
+
+/// `ICoreWebView2WebResourceRequest`.
+#[repr(C)]
+struct WebResourceRequest {
+    unknown: Unknown,
+    get_uri: unsafe extern "system" fn(Ptr, *mut Pwstr) -> Hresult,
+    _4: [usize; 1],
+    get_method: unsafe extern "system" fn(Ptr, *mut Pwstr) -> Hresult,
 }
 
 /// `ICoreWebView2NavigationCompletedEventArgs`.
@@ -534,13 +615,26 @@ fn register_class(class: &[u16]) -> io::Result<()> {
     Ok(())
 }
 
-/// The window size whose client area is `size` logical pixels at `dpi`.
-fn outer_size(size: (f64, f64), dpi: u32) -> (i32, i32) {
+/// The size of a window with `style` whose client area is `size` logical
+/// pixels at `dpi`.
+fn outer_size(size: (f64, f64), dpi: u32, style: u32) -> (i32, i32) {
     let px = |v: f64| (v * f64::from(dpi) / 96.0).round().clamp(1.0, f64::from(i32::MAX / 2)) as i32;
     let mut r = Rect { left: 0, top: 0, right: px(size.0), bottom: px(size.1) };
     // SAFETY: `r` is live for the call to update.
-    unsafe { AdjustWindowRectExForDpi(&mut r, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi) };
+    unsafe { AdjustWindowRectExForDpi(&mut r, style, FALSE, 0, dpi) };
     (r.right - r.left, r.bottom - r.top)
+}
+
+/// The window's style.
+fn style_of(hwnd: Hwnd) -> u32 {
+    // SAFETY: a value call; a stale handle answers 0.
+    unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 }
+}
+
+/// The window's dots per inch.
+fn dpi_of(hwnd: Hwnd) -> u32 {
+    // SAFETY: a value call; a stale handle answers 0.
+    unsafe { GetDpiForWindow(hwnd) }.max(1)
 }
 
 /// What the window procedure and WebView2's callbacks of one webview reach.
@@ -548,9 +642,16 @@ struct Shared {
     hooks: Hooks,
     /// 0 once the window is destroyed.
     hwnd: Cell<Hwnd>,
-    min_size: Option<(f64, f64)>,
+    min_size: Cell<Option<(f64, f64)>>,
+    /// While fullscreen, the style and place to go back to.
+    restore: Cell<Option<(isize, Rect)>>,
+    background: Option<[u8; 4]>,
     controller: RefCell<Option<Com>>,
     webview: RefCell<Option<Com>>,
+    /// Kept for making responses to the app's schemes.
+    environment: RefCell<Option<Com>>,
+    /// The app's schemes, by the origin each is served on.
+    schemes: Vec<(String, SchemeHandler)>,
 }
 
 impl Shared {
@@ -589,6 +690,7 @@ impl Shared {
     fn destroyed(&self) {
         self.hwnd.set(0);
         drop(self.webview.borrow_mut().take());
+        drop(self.environment.borrow_mut().take());
         let controller = self.controller.borrow_mut().take();
         if let Some(c) = controller {
             // SAFETY: an ICoreWebView2Controller, closed once.
@@ -616,6 +718,11 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize
         match msg {
             WM_SIZE => {
                 shared.fit();
+                if wp != SIZE_MINIMIZED
+                    && let Some((width, height)) = client_size(hwnd)
+                {
+                    shared.hooks.emit(Event::Resized { width, height });
+                }
                 return 0;
             }
             WM_MOVE => {
@@ -623,6 +730,12 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize
                 shared.with_controller(|c, t| unsafe {
                     (t.notify_parent_window_position_changed)(c.0);
                 });
+                // SAFETY: a value call.
+                if unsafe { IsIconic(hwnd) } == FALSE
+                    && let Some((x, y)) = window_position(hwnd)
+                {
+                    shared.hooks.emit(Event::Moved { x, y });
+                }
             }
             WM_SETFOCUS => {
                 // SAFETY: a controller.
@@ -632,9 +745,8 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize
                 return 0;
             }
             WM_GETMINMAXINFO => {
-                if let Some(min) = shared.min_size {
-                    // SAFETY: a value call on this window.
-                    let (x, y) = outer_size(min, unsafe { GetDpiForWindow(hwnd) });
+                if let Some(min) = shared.min_size.get() {
+                    let (x, y) = outer_size(min, dpi_of(hwnd), style_of(hwnd));
                     // SAFETY: for WM_GETMINMAXINFO, `lp` points to a MINMAXINFO.
                     unsafe { (*(lp as *mut MinMaxInfo)).min_track_size = Point { x, y } };
                     return 0;
@@ -683,20 +795,37 @@ impl View {
         let class = wide("wisp-webview");
         register_class(&class)?;
         let title = wide(&options.title);
+        let style = if options.decorations { WS_OVERLAPPEDWINDOW } else { WS_UNDECORATED };
         // SAFETY: NUL-terminated class and title that outlive the call; no
         // parent, menu or creation data.
-        let hwnd = unsafe {
-            CreateWindowExW(0, class.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, 0, 0, GetModuleHandleW(null()), null_mut())
-        };
+        let hwnd = unsafe { CreateWindowExW(0, class.as_ptr(), title.as_ptr(), style, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, 0, 0, GetModuleHandleW(null()), null_mut()) };
         if hwnd == 0 {
             return Err(io::Error::last_os_error());
         }
+        let dpi = dpi_of(hwnd);
+        let (w, h) = outer_size(options.size, dpi, style);
         // SAFETY: value calls on the window just made.
         unsafe {
-            let (w, h) = outer_size(options.size, GetDpiForWindow(hwnd));
-            SetWindowPos(hwnd, 0, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            match options.position {
+                Some((x, y)) => SetWindowPos(hwnd, 0, physical(x, dpi), physical(y, dpi), w, h, SWP_NOZORDER | SWP_NOACTIVATE),
+                None => SetWindowPos(hwnd, 0, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE),
+            };
+            if options.always_on_top {
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
         }
-        let shared = Rc::new(Shared { hooks, hwnd: Cell::new(hwnd), min_size: options.min_size, controller: RefCell::new(None), webview: RefCell::new(None) });
+        let schemes = options.schemes.iter().map(|s| (crate::scheme::origin(&s.name), s.handler.clone())).collect();
+        let shared = Rc::new(Shared {
+            hooks,
+            hwnd: Cell::new(hwnd),
+            min_size: Cell::new(options.min_size),
+            restore: Cell::new(None),
+            background: options.background,
+            controller: RefCell::new(None),
+            webview: RefCell::new(None),
+            environment: RefCell::new(None),
+            schemes,
+        });
         WINDOWS.with_borrow_mut(|w| w.push((hwnd, Rc::downgrade(&shared))));
 
         let mut scripts = vec![wide(&bridge_script("window.chrome.webview.postMessage(text)"))];
@@ -756,6 +885,175 @@ impl View {
             unsafe { SetWindowTextW(hwnd, title.as_ptr()) };
         }
     }
+
+    /// The live window, if it is still open.
+    fn hwnd(&self) -> Option<Hwnd> {
+        let hwnd = self.shared.hwnd.get();
+        (hwnd != 0).then_some(hwnd)
+    }
+
+    pub(crate) fn size(&self) -> Option<(f64, f64)> {
+        self.hwnd().and_then(client_size)
+    }
+
+    pub(crate) fn set_size(&self, width: f64, height: f64) {
+        let Some(hwnd) = self.hwnd() else { return };
+        let (w, h) = outer_size((width, height), dpi_of(hwnd), style_of(hwnd));
+        // SAFETY: value arguments on a live window.
+        unsafe { SetWindowPos(hwnd, 0, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
+
+    pub(crate) fn position(&self) -> Option<(f64, f64)> {
+        self.hwnd().and_then(window_position)
+    }
+
+    pub(crate) fn set_position(&self, x: f64, y: f64) {
+        let Some(hwnd) = self.hwnd() else { return };
+        let dpi = dpi_of(hwnd);
+        // SAFETY: value arguments on a live window.
+        unsafe { SetWindowPos(hwnd, 0, physical(x, dpi), physical(y, dpi), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
+
+    pub(crate) fn set_min_size(&self, width: f64, height: f64) {
+        self.shared.min_size.set(Some((width, height)));
+        if let Some((w, h)) = self.size()
+            && (w < width || h < height)
+        {
+            self.set_size(w.max(width), h.max(height));
+        }
+    }
+
+    pub(crate) fn set_fullscreen(&self, on: bool) {
+        let Some(hwnd) = self.hwnd() else { return };
+        match (on, self.shared.restore.get()) {
+            (true, None) => {
+                let mut place = Rect::default();
+                let mut info = MonitorInfo { size: size_of::<MonitorInfo>() as u32, ..MonitorInfo::default() };
+                // SAFETY: a live window and slots for its place and its
+                // monitor's; the style changes and the frame is redrawn.
+                unsafe {
+                    GetWindowRect(hwnd, &mut place);
+                    let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                    if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) == FALSE {
+                        return;
+                    }
+                    self.shared.restore.set(Some((style, place)));
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, (style as u32 & !WS_OVERLAPPEDWINDOW & !WS_UNDECORATED | WS_POPUP | WS_VISIBLE) as isize);
+                    let m = info.monitor;
+                    SetWindowPos(hwnd, 0, m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOZORDER);
+                }
+            }
+            (false, Some((style, r))) => {
+                self.shared.restore.set(None);
+                // SAFETY: a live window, given back its style and place.
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+                    SetWindowPos(hwnd, 0, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOZORDER);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn is_fullscreen(&self) -> bool {
+        self.hwnd().is_some() && self.shared.restore.get().is_some()
+    }
+
+    pub(crate) fn set_maximized(&self, on: bool) {
+        if let Some(hwnd) = self.hwnd() {
+            // SAFETY: a value call on a live window.
+            unsafe { ShowWindow(hwnd, if on { SW_MAXIMIZE } else { SW_RESTORE }) };
+        }
+    }
+
+    pub(crate) fn is_maximized(&self) -> bool {
+        // SAFETY: a value call on a live window.
+        self.hwnd().is_some_and(|h| unsafe { IsZoomed(h) } != FALSE)
+    }
+
+    pub(crate) fn minimize(&self) {
+        if let Some(hwnd) = self.hwnd() {
+            // SAFETY: a value call on a live window.
+            unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+        }
+    }
+
+    pub(crate) fn set_always_on_top(&self, on: bool) {
+        if let Some(hwnd) = self.hwnd() {
+            // SAFETY: value arguments on a live window.
+            unsafe { SetWindowPos(hwnd, if on { HWND_TOPMOST } else { HWND_NOTOPMOST }, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+        }
+    }
+
+    pub(crate) fn focus(&self) {
+        if let Some(hwnd) = self.hwnd() {
+            // SAFETY: value calls on a live window.
+            unsafe {
+                if IsIconic(hwnd) != FALSE {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                SetForegroundWindow(hwnd);
+            }
+        }
+    }
+
+    pub(crate) fn start_drag(&self) {
+        let Some(hwnd) = self.hwnd() else { return };
+        let mut at = Point::default();
+        // SAFETY: a slot for the cursor; then the page's capture is let go
+        // and the window is told its title bar was pressed there, which
+        // starts Windows' own move loop.
+        unsafe {
+            GetCursorPos(&mut at);
+            ReleaseCapture();
+            let lp = ((at.y as u32 & 0xFFFF) << 16 | (at.x as u32 & 0xFFFF)) as isize;
+            PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, lp);
+        }
+    }
+
+    pub(crate) fn scale_factor(&self) -> f64 {
+        self.hwnd().map_or(1.0, |h| f64::from(dpi_of(h)) / 96.0)
+    }
+
+    pub(crate) fn work_area(&self) -> Option<Area> {
+        let hwnd = self.hwnd()?;
+        let mut info = MonitorInfo { size: size_of::<MonitorInfo>() as u32, ..MonitorInfo::default() };
+        // SAFETY: a live window's monitor and a sized slot for its details.
+        if unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) } == FALSE {
+            return None;
+        }
+        let dpi = dpi_of(hwnd);
+        let r = info.work;
+        Some(Area { x: logical(r.left, dpi), y: logical(r.top, dpi), width: logical(r.right - r.left, dpi), height: logical(r.bottom - r.top, dpi) })
+    }
+}
+
+fn physical(v: f64, dpi: u32) -> i32 {
+    (v * f64::from(dpi) / 96.0).round() as i32
+}
+
+fn logical(v: i32, dpi: u32) -> f64 {
+    f64::from(v) * 96.0 / f64::from(dpi)
+}
+
+/// The client area's size in logical pixels.
+fn client_size(hwnd: Hwnd) -> Option<(f64, f64)> {
+    let mut r = Rect::default();
+    // SAFETY: a slot for the rectangle; a stale handle fails.
+    (unsafe { GetClientRect(hwnd, &mut r) } != FALSE).then(|| {
+        let dpi = dpi_of(hwnd);
+        (logical(r.right - r.left, dpi), logical(r.bottom - r.top, dpi))
+    })
+}
+
+/// The window's top left corner in logical pixels.
+fn window_position(hwnd: Hwnd) -> Option<(f64, f64)> {
+    let mut r = Rect::default();
+    // SAFETY: a slot for the rectangle; a stale handle fails.
+    (unsafe { GetWindowRect(hwnd, &mut r) } != FALSE).then(|| {
+        let dpi = dpi_of(hwnd);
+        (logical(r.left, dpi), logical(r.top, dpi))
+    })
 }
 
 impl Drop for View {
@@ -777,6 +1075,9 @@ fn environment_ready(weak: &Weak<Shared>, start: &Rc<Start>, hr: Hresult, enviro
     }
     // SAFETY: WebView2 lends the environment for the call.
     let environment = unsafe { Com::add_ref(environment) };
+    // SAFETY: the same live environment, with a reference for the scheme
+    // handler.
+    *shared.environment.borrow_mut() = Some(unsafe { Com::add_ref(environment.0) });
     let (weak, start) = (weak.clone(), start.clone());
     let incognito = start.incognito;
     let ready = handler::<Hresult, Ptr>(IID_CONTROLLER_COMPLETED, move |hr, controller| controller_ready(&weak, &start, hr, controller));
@@ -818,6 +1119,11 @@ fn controller_ready(weak: &Weak<Shared>, start: &Rc<Start>, hr: Hresult, control
     }
     // SAFETY: WebView2 lends the controller for the call; this keeps it.
     let controller = unsafe { Com::add_ref(controller) };
+    if let (Some([r, g, b, a]), Some(c2)) = (shared.background, controller.query(&IID_CONTROLLER2)) {
+        // SAFETY: an ICoreWebView2Controller2 and a colour by value, in
+        // COREWEBVIEW2_COLOR's order.
+        unsafe { (c2.get::<Controller2>().put_default_background_color)(c2.0, [a, r, g, b]) };
+    }
     let mut webview = null_mut();
     // SAFETY: an ICoreWebView2Controller and a slot for the webview.
     unsafe { (controller.get::<Controller>().get_core_webview2)(controller.0, &mut webview) };
@@ -842,6 +1148,22 @@ fn controller_ready(weak: &Weak<Shared>, start: &Rc<Start>, hr: Hresult, control
         (t.add_navigation_completed)(webview.0, on_navigation_completed(weak.clone()).0, &mut token);
         (t.add_process_failed)(webview.0, on_process_failed(weak.clone()).0, &mut token);
         (t.add_web_message_received)(webview.0, on_message(weak.clone()).0, &mut token);
+        // The page called window.close().
+        let closing = weak.clone();
+        let close = handler::<Ptr, Ptr>(IID_WINDOW_CLOSE_REQUESTED, move |_, _| {
+            if let Some(shared) = closing.upgrade() {
+                shared.hooks.emit(Event::CloseRequested);
+            }
+        });
+        (t.add_window_close_requested)(webview.0, close.0, &mut token);
+        // The app's schemes, before anything loads.
+        for (origin, _) in &shared.schemes {
+            let filter = wide(&format!("{origin}/*"));
+            (t.add_web_resource_requested_filter)(webview.0, filter.as_ptr(), WEB_RESOURCE_CONTEXT_ALL);
+        }
+        if !shared.schemes.is_empty() {
+            (t.add_web_resource_requested)(webview.0, on_resource(weak.clone()).0, &mut token);
+        }
     }
     *shared.controller.borrow_mut() = Some(controller);
     *shared.webview.borrow_mut() = Some(webview);
@@ -952,6 +1274,49 @@ fn on_message(weak: Weak<Shared>) -> Com {
         let text = take_string(|out| unsafe { (t.try_get_web_message_as_string)(args, out) });
         if let (Some(page), Some(text)) = (page, text) {
             shared.hooks.message(&page, &text);
+        }
+    })
+}
+
+fn on_resource(weak: Weak<Shared>) -> Com {
+    handler::<Ptr, Ptr>(IID_WEB_RESOURCE_REQUESTED, move |_sender, args| {
+        let Some(shared) = weak.upgrade() else { return };
+        // SAFETY: WebView2 lends the event's arguments for the call; the
+        // request comes with a reference of its own.
+        let request = unsafe {
+            let mut request = null_mut();
+            (table::<WebResourceRequestedArgs>(args).get_request)(args, &mut request);
+            Com::own(request)
+        };
+        let Some(request) = request else { return };
+        // SAFETY: an ICoreWebView2WebResourceRequest and slots for strings.
+        let (url, method) = unsafe {
+            let t = request.get::<WebResourceRequest>();
+            (take_string(|out| (t.get_uri)(request.0, out)).unwrap_or_default(), take_string(|out| (t.get_method)(request.0, out)).unwrap_or_default())
+        };
+        let Some((_, handler)) = shared.schemes.iter().find(|(origin, _)| same_origin(&url, origin)) else { return };
+        let call = std::panic::AssertUnwindSafe(|| handler(&Request::new(&method, &url)));
+        let response = std::panic::catch_unwind(call).unwrap_or_else(|_| Response::new(500, "text/plain; charset=utf-8", "the app's handler panicked"));
+        let mut headers = format!("Content-Type: {}", response.content_type);
+        for (name, value) in &response.headers {
+            headers.push_str(&format!("\r\n{name}: {value}"));
+        }
+        let (headers, reason) = (wide(&headers), wide(response.reason()));
+        let environment = shared.environment.borrow();
+        let Some(environment) = environment.as_ref() else { return };
+        let Ok(len) = u32::try_from(response.body.len()) else { return };
+        // SAFETY: the bytes are live for the call, which copies them; the
+        // stream comes with a reference of its own.
+        let Some(stream) = (unsafe { Com::own(SHCreateMemStream(response.body.as_ptr(), len)) }) else { return };
+        // SAFETY: an ICoreWebView2Environment, the stream, NUL-terminated
+        // strings it copies, and a slot for the response, which comes with a
+        // reference of its own; the arguments take theirs.
+        unsafe {
+            let mut out = null_mut();
+            (environment.get::<Environment>().create_web_resource_response)(environment.0, stream.0, i32::from(response.status), reason.as_ptr(), headers.as_ptr(), &mut out);
+            if let Some(out) = Com::own(out) {
+                (table::<WebResourceRequestedArgs>(args).put_response)(args, out.0);
+            }
         }
     })
 }
