@@ -104,6 +104,7 @@ const IID_NEW_WINDOW_REQUESTED: Guid = Guid(0xd4c1_85fe, 0xc81c, 0x4989, [0x97, 
 const IID_NAVIGATION_COMPLETED: Guid = Guid(0xd33a_35bf, 0x1c49, 0x4f98, [0x93, 0xab, 0x00, 0x6e, 0x05, 0x33, 0xfe, 0x1c]);
 const IID_PROCESS_FAILED: Guid = Guid(0x79e0_aea4, 0x990b, 0x42d9, [0xaa, 0x1d, 0x0f, 0xcc, 0x2e, 0x5b, 0xc7, 0xf1]);
 const IID_ADD_SCRIPT_COMPLETED: Guid = Guid(0xb993_69f3, 0x9b11, 0x47b5, [0xbc, 0x6f, 0x8e, 0x78, 0x95, 0xfc, 0xea, 0x17]);
+const IID_WINDOW_CLOSE_REQUESTED: Guid = Guid(0x5c19_e9e0, 0x092f, 0x486b, [0xaf, 0xfa, 0xca, 0x82, 0x31, 0x91, 0x30, 0x39]);
 const IID_CONTROLLER2: Guid = Guid(0xc979_903e, 0xd4ca, 0x4228, [0x92, 0xeb, 0x47, 0xee, 0x3f, 0xa9, 0x6e, 0xab]);
 const IID_WEB_RESOURCE_REQUESTED: Guid = Guid(0xab00_b74c, 0x15f1, 0x4646, [0x80, 0xe8, 0xe7, 0x63, 0x41, 0xd2, 0x5d, 0x71]);
 const IID_EXECUTE_SCRIPT_COMPLETED: Guid = Guid(0x4951_1172, 0xcc67, 0x4bca, [0x99, 0x23, 0x13, 0x71, 0x12, 0xf4, 0xc4, 0xcc]);
@@ -301,6 +302,8 @@ struct WebView {
     add_web_resource_requested: AddHandler,
     _56: [usize; 1],
     add_web_resource_requested_filter: unsafe extern "system" fn(Ptr, Pcwstr, i32) -> Hresult,
+    _58: [usize; 1],
+    add_window_close_requested: AddHandler,
 }
 
 /// `ICoreWebView2Settings`.
@@ -1145,6 +1148,14 @@ fn controller_ready(weak: &Weak<Shared>, start: &Rc<Start>, hr: Hresult, control
         (t.add_navigation_completed)(webview.0, on_navigation_completed(weak.clone()).0, &mut token);
         (t.add_process_failed)(webview.0, on_process_failed(weak.clone()).0, &mut token);
         (t.add_web_message_received)(webview.0, on_message(weak.clone()).0, &mut token);
+        // The page called window.close().
+        let closing = weak.clone();
+        let close = handler::<Ptr, Ptr>(IID_WINDOW_CLOSE_REQUESTED, move |_, _| {
+            if let Some(shared) = closing.upgrade() {
+                shared.hooks.emit(Event::CloseRequested);
+            }
+        });
+        (t.add_window_close_requested)(webview.0, close.0, &mut token);
         // The app's schemes, before anything loads.
         for (origin, _) in &shared.schemes {
             let filter = wide(&format!("{origin}/*"));

@@ -205,6 +205,7 @@ api! {
         webkit_web_view_new_with_context: fn(Ptr) -> Ptr;
         webkit_web_view_get_user_content_manager: fn(Ptr) -> Ptr;
         webkit_web_view_get_settings: fn(Ptr) -> Ptr;
+        webkit_web_view_get_context: fn(Ptr) -> Ptr;
         webkit_web_view_load_uri: fn(Ptr, *const c_char);
         webkit_web_view_get_uri: fn(Ptr) -> *const c_char;
         webkit_settings_set_enable_developer_extras: fn(Ptr, GBool);
@@ -229,12 +230,28 @@ api! {
         webkit_uri_scheme_response_set_content_type: fn(Ptr, *const c_char);
         webkit_uri_scheme_response_set_http_headers: fn(Ptr, Ptr);
         webkit_web_view_set_background_color: fn(Ptr, *const GdkRgba);
+        webkit_web_view_get_type: fn() -> usize;
+        webkit_web_context_set_automation_allowed: fn(Ptr, GBool);
+        webkit_automation_session_set_application_info: fn(Ptr, Ptr);
+        webkit_application_info_new: fn() -> Ptr;
+        webkit_application_info_set_name: fn(Ptr, *const c_char);
+        webkit_application_info_set_version: fn(Ptr, u64, u64, u64);
+        webkit_application_info_unref: fn(Ptr);
     }
 }
 
 /// `webkit_website_data_manager_new`, which takes property names and values
 /// and a terminating null.
 type DataManagerNew = unsafe extern "C" fn(*const c_char, ...) -> Ptr;
+
+/// `g_object_new`: a type, then property names and values, then a null.
+type ObjectNew = unsafe extern "C" fn(usize, *const c_char, ...) -> Ptr;
+
+/// Whether this run lets a WebDriver client drive the page: set
+/// `WISP_WEBVIEW_AUTOMATION=1` and start the app from WebKitWebDriver.
+fn automation() -> bool {
+    std::env::var_os("WISP_WEBVIEW_AUTOMATION").is_some_and(|v| v == "1")
+}
 
 /// The loaded libraries, or why they could not be loaded.
 fn api() -> io::Result<&'static Api> {
@@ -433,8 +450,20 @@ impl View {
                 (api.webkit_security_manager_register_uri_scheme_as_secure)(security, name.as_ptr());
                 (api.webkit_security_manager_register_uri_scheme_as_cors_enabled)(security, name.as_ptr());
             }
-            let view = (api.webkit_web_view_new_with_context)(context);
-            (api.g_object_unref)(context);
+            let automated = automation();
+            let view = if automated {
+                // Automation drives only a view made as one it controls.
+                (api.webkit_web_context_set_automation_allowed)(context, TRUE);
+                let gobject = open_library(c"libgobject-2.0.so.0")?;
+                let new = symbol(gobject, c"g_object_new");
+                if new.is_null() {
+                    return Err(io::Error::new(io::ErrorKind::Unsupported, "GObject lacks g_object_new"));
+                }
+                let new: ObjectNew = std::mem::transmute(new);
+                new((api.webkit_web_view_get_type)(), c"web-context".as_ptr(), context, c"is-controlled-by-automation".as_ptr(), TRUE, std::ptr::null::<c_char>())
+            } else {
+                (api.webkit_web_view_new_with_context)(context)
+            };
             let settings = (api.webkit_web_view_get_settings)(view);
             (api.webkit_settings_set_enable_developer_extras)(settings, GBool::from(options.devtools));
 
@@ -471,9 +500,14 @@ impl View {
             connect(&shared, window, c"delete-event", on_delete as *const ());
             connect(&shared, window, c"destroy", on_destroy as *const ());
             connect(&shared, window, c"configure-event", on_configure as *const ());
+            if automated {
+                connect(&shared, (api.webkit_web_view_get_context)(view), c"automation-started", on_automation_started as *const ());
+            }
             connect(&shared, view, c"decide-policy", on_decide_policy as *const ());
             connect(&shared, view, c"load-changed", on_load_changed as *const ());
             connect(&shared, view, c"web-process-terminated", on_terminated as *const ());
+            // The page called window.close(), or an automation session ended.
+            connect(&shared, view, c"close", on_view_close as *const ());
             connect(&shared, content, c"script-message-received::wisp", on_message as *const ());
 
             (api.gtk_widget_show_all)(window);
@@ -661,6 +695,22 @@ unsafe fn connect(shared: &Rc<Shared>, object: Ptr, signal: &CStr, handler: *con
     unsafe { (shared.api.g_signal_connect_data)(object, signal.as_ptr(), handler as Ptr, data, Some(release), 0) };
 }
 
+/// `connect`, from a handler that has only the `Shared` it was given.
+///
+/// # Safety
+/// As for `connect`; `shared` is held by an `Rc` (every `Shared` is).
+unsafe fn connect_raw(shared: &Shared, object: Ptr, signal: &CStr, handler: *const ()) {
+    // SAFETY: `shared` came from an `Rc`, so taking a further reference to
+    // it from its pointer is sound.
+    let shared = unsafe {
+        let p = shared as *const Shared;
+        Rc::increment_strong_count(p);
+        Rc::from_raw(p)
+    };
+    // SAFETY: as the caller vouches.
+    unsafe { connect(&shared, object, signal, handler) };
+}
+
 /// The `Shared` a handler was connected with.
 ///
 /// # Safety
@@ -689,12 +739,40 @@ unsafe extern "C" fn on_delete(_window: Ptr, _event: Ptr, data: Ptr) -> GBool {
     TRUE
 }
 
+unsafe extern "C" fn on_view_close(_view: Ptr, data: Ptr) {
+    // SAFETY: connected with Shared data.
+    unsafe { shared(data) }.hooks.emit(Event::CloseRequested);
+}
+
 unsafe extern "C" fn on_destroy(_window: Ptr, data: Ptr) {
     // SAFETY: connected with Shared data.
     let shared = unsafe { shared(data) };
     shared.window.set(std::ptr::null_mut());
     shared.view.set(std::ptr::null_mut());
     shared.hooks.emit(Event::Closed);
+}
+
+unsafe extern "C" fn on_automation_started(_context: Ptr, session: Ptr, data: Ptr) {
+    // SAFETY: connected with Shared data; `session` is the new automation
+    // session. It is told the browser's name and version, which WebDriver
+    // clients match as `browserName`, and given this window's view.
+    unsafe {
+        let shared = shared(data);
+        let api = shared.api;
+        let info = (api.webkit_application_info_new)();
+        (api.webkit_application_info_set_name)(info, c"wisp-webview".as_ptr());
+        let v = |s: &str| s.parse::<u64>().unwrap_or(0);
+        (api.webkit_application_info_set_version)(info, v(env!("CARGO_PKG_VERSION_MAJOR")), v(env!("CARGO_PKG_VERSION_MINOR")), v(env!("CARGO_PKG_VERSION_PATCH")));
+        (api.webkit_automation_session_set_application_info)(session, info);
+        (api.webkit_application_info_unref)(info);
+        connect_raw(shared, session, c"create-web-view", on_create_web_view as *const ());
+    }
+}
+
+/// The automation session wants a view to drive: this window's.
+unsafe extern "C" fn on_create_web_view(_session: Ptr, data: Ptr) -> Ptr {
+    // SAFETY: connected with Shared data.
+    unsafe { shared(data) }.view.get()
 }
 
 unsafe extern "C" fn on_configure(_window: Ptr, _event: Ptr, data: Ptr) -> GBool {

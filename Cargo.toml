@@ -1,6 +1,6 @@
 [package]
 name = "wisp-webview"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "An add-on for wisp apps: web content in a window, through the system's own web engine (WebKitGTK, WebView2, WKWebView)."

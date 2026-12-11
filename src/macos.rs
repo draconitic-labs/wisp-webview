@@ -281,6 +281,7 @@ fn delegate_class() -> Id {
             add(c"webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:", create_web_view as *const c_void, "@@:@@@@");
             add(c"webView:didFinishNavigation:", did_finish as *const c_void, "v@:@@");
             add(c"webViewWebContentProcessDidTerminate:", process_terminated as *const c_void, "v@:@");
+            add(c"webViewDidClose:", view_did_close as *const c_void, "v@:@");
             add(c"userContentController:didReceiveScriptMessage:", did_receive_message as *const c_void, "v@:@@");
             add(c"windowShouldClose:", window_should_close as *const c_void, &format!("{BOOL_ENC}@:@"));
             add(c"windowWillClose:", window_will_close as *const c_void, "v@:@");
@@ -765,7 +766,7 @@ extern "C" fn window_will_close(this: Id, _: Sel, _notification: Id) {
 /// A file input asked for files: WebKit shows no panel itself, so this
 /// shows the open panel, modal, as the page's input asks (several files,
 /// folders), and gives WebKit what was chosen, or nil when cancelled.
-extern "C" fn run_open_panel(_this: Id, _: Sel, _view: Id, parameters: Id, _frame: Id, handler: *mut Block<Id>) {
+extern "C" fn run_open_panel(_this: Id, _: Sel, view: Id, parameters: Id, _frame: Id, handler: *mut Block<Id>) {
     let _pool = Pool::new();
     // SAFETY: WKOpenPanelParameters answers both properties (folders from
     // macOS 10.13.4, so asked first); NSOpenPanel's methods take and return
@@ -780,6 +781,10 @@ extern "C" fn run_open_panel(_this: Id, _: Sel, _view: Id, parameters: Id, _fram
         let folders: Bool = if can != NO { send!(parameters, c"allowsDirectories") } else { NO };
         call!(panel, c"setCanChooseDirectories:", folders);
         let answer: isize = send!(panel, c"runModal");
+        // Give the page's window the keyboard back, so the next click is
+        // the page's and not spent on making the window key again.
+        let window: Id = send!(view, c"window");
+        call!(window, c"makeKeyAndOrderFront:", NIL);
         if answer == MODAL_RESPONSE_OK { send!(panel, c"URLs") } else { NIL }
     };
     // SAFETY: WebKit's completion handler, a block taking an NSArray of
@@ -831,5 +836,12 @@ extern "C" fn window_did_resize(this: Id, _: Sel, _notification: Id) {
         && let Some((width, height)) = shared.size()
     {
         shared.hooks.emit(Event::Resized { width, height });
+    }
+}
+
+/// The page called window.close().
+extern "C" fn view_did_close(this: Id, _: Sel, _view: Id) {
+    if let Some(shared) = shared_of(this) {
+        shared.hooks.emit(Event::CloseRequested);
     }
 }
