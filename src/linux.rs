@@ -9,7 +9,7 @@
 //! Signatures are those of the headers of WebKitGTK 2.54 (API 4.1), GTK
 //! 3.24 and GLib 2.86.
 
-use crate::scheme::{Handler, Request};
+use crate::scheme::{Handler, Later, Request, Responder, Response};
 use crate::{Area, Event, Hooks, WebviewOptions, bridge_script, init_script};
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
@@ -29,6 +29,7 @@ type DestroyNotify = unsafe extern "C" fn(Ptr);
 type SchemeRequest = unsafe extern "C" fn(Ptr, Ptr);
 type AsyncReady = unsafe extern "C" fn(Ptr, Ptr, Ptr);
 type PrinterFunc = unsafe extern "C" fn(Ptr, Ptr) -> GBool;
+type SourceFunc = unsafe extern "C" fn(Ptr) -> GBool;
 type CairoWrite = unsafe extern "C" fn(Ptr, *const u8, c_uint) -> c_int;
 
 const FALSE: GBool = 0;
@@ -162,6 +163,7 @@ api! {
         g_malloc: fn(usize) -> Ptr;
         g_free: fn(Ptr);
         g_error_free: fn(*mut GError);
+        g_idle_add: fn(SourceFunc, Ptr) -> c_uint;
         g_filename_to_uri: fn(*const c_char, *const c_char, *mut *mut GError) -> *mut c_char;
     }
     c"libcairo.so.2" {
@@ -178,6 +180,7 @@ api! {
     c"libgobject-2.0.so.0" {
         g_signal_connect_data: fn(Ptr, *const c_char, Ptr, Ptr, Option<Notify>, c_uint) -> c_ulong;
         g_object_unref: fn(Ptr);
+        g_object_ref: fn(Ptr) -> Ptr;
         g_type_name_from_instance: fn(Ptr) -> *const c_char;
     }
     c"libgdk-3.so.0" {
@@ -459,7 +462,7 @@ impl View {
             (false, Some(dir)) => Some((text(&dir.join("data").to_string_lossy())?, text(&dir.join("cache").to_string_lossy())?)),
             _ => None,
         };
-        let schemes = options.schemes.iter().map(|s| Ok((text(&s.name)?, s.handler.clone()))).collect::<io::Result<Vec<_>>>()?;
+        let schemes = options.schemes.iter().map(|s| Ok((text(&s.name)?, s.handler.clone(), s.later.clone()))).collect::<io::Result<Vec<_>>>()?;
 
         // SAFETY: GTK was started on this thread. Every pointer passed is
         // either one GTK or WebKit just returned or a NUL-terminated string
@@ -485,9 +488,14 @@ impl View {
             // Before anything loads: the app's schemes, each a secure origin
             // whose pages may fetch from it.
             let security = (api.webkit_web_context_get_security_manager)(context);
-            for (name, handler) in schemes {
-                let data = Box::into_raw(Box::new(handler)) as Ptr;
-                (api.webkit_web_context_register_uri_scheme)(context, name.as_ptr(), on_scheme_request, data, Some(drop_handler));
+            for (name, handler, later) in schemes {
+                if let Some(later) = later {
+                    let data = Box::into_raw(Box::new(later)) as Ptr;
+                    (api.webkit_web_context_register_uri_scheme)(context, name.as_ptr(), on_scheme_request_later, data, Some(drop_later));
+                } else {
+                    let data = Box::into_raw(Box::new(handler)) as Ptr;
+                    (api.webkit_web_context_register_uri_scheme)(context, name.as_ptr(), on_scheme_request, data, Some(drop_handler));
+                }
                 (api.webkit_security_manager_register_uri_scheme_as_secure)(security, name.as_ptr());
                 (api.webkit_security_manager_register_uri_scheme_as_cors_enabled)(security, name.as_ptr());
             }
@@ -1113,12 +1121,74 @@ unsafe extern "C" fn on_scheme_request(request: Ptr, data: Ptr) {
     // context is; `request` is WebKit's live request, answered once below.
     unsafe {
         let handler = &*(data as *const Handler);
+        let call = std::panic::AssertUnwindSafe(|| handler(&scheme_request(api, request)));
+        let response = std::panic::catch_unwind(call).unwrap_or_else(|_| Response::new(500, "text/plain; charset=utf-8", "the app's handler panicked"));
+        finish(api, request, &response);
+    }
+}
+
+unsafe extern "C" fn drop_later(data: Ptr) {
+    // SAFETY: the box `open` leaked for one scheme answered later, dropped
+    // once, when the context lets the scheme go.
+    drop(unsafe { Box::from_raw(data as *mut Later) });
+}
+
+/// A request for a scheme answered later: WebKit's request is kept, and the
+/// answer, from any thread, comes back to this thread through GLib's idle
+/// queue, which wakes the loop.
+unsafe extern "C" fn on_scheme_request_later(request: Ptr, data: Ptr) {
+    let Ok(api) = api() else { return };
+    // SAFETY: the box registered with the scheme, alive while the context
+    // is; `request` is WebKit's live request, kept by the reference taken
+    // here until `answer_later` finishes it.
+    let (later, asked, kept) = unsafe { (&*(data as *const Later), scheme_request(api, request), (api.g_object_ref)(request) as usize) };
+    let responder = Responder::new(move |response| {
+        let answer = Box::into_raw(Box::new((kept, response))) as Ptr;
+        // SAFETY: g_idle_add may be called from any thread; the box is taken
+        // back once, on the loop's thread.
+        unsafe { (api.g_idle_add)(answer_later, answer) };
+    });
+    // A panic drops the responder, which answers with a 500.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| later(asked, responder)));
+}
+
+unsafe extern "C" fn answer_later(data: Ptr) -> GBool {
+    // SAFETY: the box a responder leaked, taken back once; its request holds
+    // the reference `on_scheme_request_later` took.
+    unsafe {
+        let (request, response) = *Box::from_raw(data as *mut (usize, Response));
+        if let Ok(api) = api() {
+            finish(api, request as Ptr, &response);
+            (api.g_object_unref)(request as Ptr);
+        }
+    }
+    // Once: remove the idle source.
+    FALSE
+}
+
+/// What the page asked for.
+///
+/// # Safety
+/// `request` is a live WebKitURISchemeRequest.
+unsafe fn scheme_request(api: &Api, request: Ptr) -> Request {
+    // SAFETY: as the caller vouches; the strings are WebKit's, copied.
+    unsafe {
         let url = copy((api.webkit_uri_scheme_request_get_uri)(request));
         let method = copy((api.webkit_uri_scheme_request_get_http_method)(request));
-        let call = std::panic::AssertUnwindSafe(|| handler(&Request::new(&method, &url)));
-        let response = std::panic::catch_unwind(call).unwrap_or_else(|_| crate::scheme::Response::new(500, "text/plain; charset=utf-8", "the app's handler panicked"));
+        Request::new(&method, &url)
+    }
+}
+
+/// Answer `request` with `response`.
+///
+/// # Safety
+/// `request` is a live WebKitURISchemeRequest not yet answered, on the
+/// loop's thread.
+unsafe fn finish(api: &Api, request: Ptr, response: &Response) {
+    // SAFETY: as the caller vouches; GLib owns the body's copy and frees it
+    // with the stream, and each object made here is released once.
+    unsafe {
         let len = response.body.len();
-        // GLib owns the copy and frees it with the stream.
         let buffer = (api.g_malloc)(len.max(1));
         std::ptr::copy_nonoverlapping(response.body.as_ptr(), buffer as *mut u8, len);
         let stream = (api.g_memory_input_stream_new_from_data)(buffer, len as isize, Some(api.g_free));
