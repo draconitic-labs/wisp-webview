@@ -31,7 +31,16 @@ jobs:
         if: runner.os != 'Linux'
         env:
           WISP_WEBVIEW_REQUIRE_DISPLAY: '1'
-        run: cargo test
+          WISP_WEBVIEW_SHOTS: ${{ runner.temp }}/shots
+        shell: bash
+        run: mkdir -p "$WISP_WEBVIEW_SHOTS" && cargo test
+      - name: Screenshots
+        if: always() && runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-shots
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
       - name: Tests, under Xvfb
         if: runner.os == 'Linux'
         env:

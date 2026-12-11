@@ -15,7 +15,8 @@
 //! that thread, which pass events on to the app through its proxy, so the
 //! app's code never runs inside one.
 
-use crate::{Event, Hooks, WebviewOptions, bridge_script, init_script};
+use crate::scheme::{Handler as SchemeHandler, Request, Response};
+use crate::{Event, Hooks, WebviewOptions, bridge_script, init_script, same_origin};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::io;
@@ -67,6 +68,7 @@ const MOVE_FOCUS_PROGRAMMATIC: i32 = 0;
 const BROWSER_PROCESS_EXITED: i32 = 0;
 const RENDER_PROCESS_EXITED: i32 = 1;
 const RUNTIME_INSTALLED: i32 = 0;
+const WEB_RESOURCE_CONTEXT_ALL: i32 = 0;
 /// The stable channel's client in EdgeUpdate's registry keys.
 const STABLE_CLIENT_STATE: &str = r"Software\Microsoft\EdgeUpdate\ClientState\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
 
@@ -84,6 +86,7 @@ const IID_NEW_WINDOW_REQUESTED: Guid = Guid(0xd4c1_85fe, 0xc81c, 0x4989, [0x97, 
 const IID_NAVIGATION_COMPLETED: Guid = Guid(0xd33a_35bf, 0x1c49, 0x4f98, [0x93, 0xab, 0x00, 0x6e, 0x05, 0x33, 0xfe, 0x1c]);
 const IID_PROCESS_FAILED: Guid = Guid(0x79e0_aea4, 0x990b, 0x42d9, [0xaa, 0x1d, 0x0f, 0xcc, 0x2e, 0x5b, 0xc7, 0xf1]);
 const IID_ADD_SCRIPT_COMPLETED: Guid = Guid(0xb993_69f3, 0x9b11, 0x47b5, [0xbc, 0x6f, 0x8e, 0x78, 0x95, 0xfc, 0xea, 0x17]);
+const IID_WEB_RESOURCE_REQUESTED: Guid = Guid(0xab00_b74c, 0x15f1, 0x4646, [0x80, 0xe8, 0xe7, 0x63, 0x41, 0xd2, 0x5d, 0x71]);
 const IID_EXECUTE_SCRIPT_COMPLETED: Guid = Guid(0x4951_1172, 0xcc67, 0x4bca, [0x99, 0x23, 0x13, 0x71, 0x12, 0xf4, 0xc4, 0xcc]);
 
 #[repr(C)]
@@ -157,6 +160,11 @@ unsafe extern "system" {
     fn RegGetValueW(key: isize, subkey: Pcwstr, value: Pcwstr, flags: u32, kind: *mut u32, data: Ptr, size: *mut u32) -> i32;
 }
 
+#[link(name = "shlwapi")]
+unsafe extern "system" {
+    fn SHCreateMemStream(init: *const u8, len: u32) -> Ptr;
+}
+
 #[link(name = "ole32")]
 unsafe extern "system" {
     fn CoInitializeEx(reserved: Ptr, flags: u32) -> Hresult;
@@ -183,6 +191,7 @@ struct Unknown {
 struct Environment {
     unknown: Unknown,
     create_controller: unsafe extern "system" fn(Ptr, Hwnd, Ptr) -> Hresult,
+    create_web_resource_response: unsafe extern "system" fn(Ptr, Ptr, i32, Pcwstr, Pcwstr, *mut Ptr) -> Hresult,
 }
 
 /// `ICoreWebView2Environment10`, which carries 2 to 9 before its own.
@@ -241,6 +250,10 @@ struct WebView {
     add_web_message_received: AddHandler,
     _35: [usize; 9],
     add_new_window_requested: AddHandler,
+    _45: [usize; 10],
+    add_web_resource_requested: AddHandler,
+    _56: [usize; 1],
+    add_web_resource_requested_filter: unsafe extern "system" fn(Ptr, Pcwstr, i32) -> Hresult,
 }
 
 /// `ICoreWebView2Settings`.
@@ -276,6 +289,24 @@ struct NewWindowArgs {
     get_uri: unsafe extern "system" fn(Ptr, *mut Pwstr) -> Hresult,
     _4: [usize; 2],
     put_handled: unsafe extern "system" fn(Ptr, Bool) -> Hresult,
+}
+
+/// `ICoreWebView2WebResourceRequestedEventArgs`.
+#[repr(C)]
+struct WebResourceRequestedArgs {
+    unknown: Unknown,
+    get_request: unsafe extern "system" fn(Ptr, *mut Ptr) -> Hresult,
+    _4: [usize; 1],
+    put_response: unsafe extern "system" fn(Ptr, Ptr) -> Hresult,
+}
+
+/// `ICoreWebView2WebResourceRequest`.
+#[repr(C)]
+struct WebResourceRequest {
+    unknown: Unknown,
+    get_uri: unsafe extern "system" fn(Ptr, *mut Pwstr) -> Hresult,
+    _4: [usize; 1],
+    get_method: unsafe extern "system" fn(Ptr, *mut Pwstr) -> Hresult,
 }
 
 /// `ICoreWebView2NavigationCompletedEventArgs`.
@@ -551,6 +582,10 @@ struct Shared {
     min_size: Option<(f64, f64)>,
     controller: RefCell<Option<Com>>,
     webview: RefCell<Option<Com>>,
+    /// Kept for making responses to the app's schemes.
+    environment: RefCell<Option<Com>>,
+    /// The app's schemes, by the origin each is served on.
+    schemes: Vec<(String, SchemeHandler)>,
 }
 
 impl Shared {
@@ -589,6 +624,7 @@ impl Shared {
     fn destroyed(&self) {
         self.hwnd.set(0);
         drop(self.webview.borrow_mut().take());
+        drop(self.environment.borrow_mut().take());
         let controller = self.controller.borrow_mut().take();
         if let Some(c) = controller {
             // SAFETY: an ICoreWebView2Controller, closed once.
@@ -696,7 +732,16 @@ impl View {
             let (w, h) = outer_size(options.size, GetDpiForWindow(hwnd));
             SetWindowPos(hwnd, 0, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        let shared = Rc::new(Shared { hooks, hwnd: Cell::new(hwnd), min_size: options.min_size, controller: RefCell::new(None), webview: RefCell::new(None) });
+        let schemes = options.schemes.iter().map(|s| (crate::scheme::origin(&s.name), s.handler.clone())).collect();
+        let shared = Rc::new(Shared {
+            hooks,
+            hwnd: Cell::new(hwnd),
+            min_size: options.min_size,
+            controller: RefCell::new(None),
+            webview: RefCell::new(None),
+            environment: RefCell::new(None),
+            schemes,
+        });
         WINDOWS.with_borrow_mut(|w| w.push((hwnd, Rc::downgrade(&shared))));
 
         let mut scripts = vec![wide(&bridge_script("window.chrome.webview.postMessage(text)"))];
@@ -777,6 +822,9 @@ fn environment_ready(weak: &Weak<Shared>, start: &Rc<Start>, hr: Hresult, enviro
     }
     // SAFETY: WebView2 lends the environment for the call.
     let environment = unsafe { Com::add_ref(environment) };
+    // SAFETY: the same live environment, with a reference for the scheme
+    // handler.
+    *shared.environment.borrow_mut() = Some(unsafe { Com::add_ref(environment.0) });
     let (weak, start) = (weak.clone(), start.clone());
     let incognito = start.incognito;
     let ready = handler::<Hresult, Ptr>(IID_CONTROLLER_COMPLETED, move |hr, controller| controller_ready(&weak, &start, hr, controller));
@@ -842,6 +890,14 @@ fn controller_ready(weak: &Weak<Shared>, start: &Rc<Start>, hr: Hresult, control
         (t.add_navigation_completed)(webview.0, on_navigation_completed(weak.clone()).0, &mut token);
         (t.add_process_failed)(webview.0, on_process_failed(weak.clone()).0, &mut token);
         (t.add_web_message_received)(webview.0, on_message(weak.clone()).0, &mut token);
+        // The app's schemes, before anything loads.
+        for (origin, _) in &shared.schemes {
+            let filter = wide(&format!("{origin}/*"));
+            (t.add_web_resource_requested_filter)(webview.0, filter.as_ptr(), WEB_RESOURCE_CONTEXT_ALL);
+        }
+        if !shared.schemes.is_empty() {
+            (t.add_web_resource_requested)(webview.0, on_resource(weak.clone()).0, &mut token);
+        }
     }
     *shared.controller.borrow_mut() = Some(controller);
     *shared.webview.borrow_mut() = Some(webview);
@@ -952,6 +1008,49 @@ fn on_message(weak: Weak<Shared>) -> Com {
         let text = take_string(|out| unsafe { (t.try_get_web_message_as_string)(args, out) });
         if let (Some(page), Some(text)) = (page, text) {
             shared.hooks.message(&page, &text);
+        }
+    })
+}
+
+fn on_resource(weak: Weak<Shared>) -> Com {
+    handler::<Ptr, Ptr>(IID_WEB_RESOURCE_REQUESTED, move |_sender, args| {
+        let Some(shared) = weak.upgrade() else { return };
+        // SAFETY: WebView2 lends the event's arguments for the call; the
+        // request comes with a reference of its own.
+        let request = unsafe {
+            let mut request = null_mut();
+            (table::<WebResourceRequestedArgs>(args).get_request)(args, &mut request);
+            Com::own(request)
+        };
+        let Some(request) = request else { return };
+        // SAFETY: an ICoreWebView2WebResourceRequest and slots for strings.
+        let (url, method) = unsafe {
+            let t = request.get::<WebResourceRequest>();
+            (take_string(|out| (t.get_uri)(request.0, out)).unwrap_or_default(), take_string(|out| (t.get_method)(request.0, out)).unwrap_or_default())
+        };
+        let Some((_, handler)) = shared.schemes.iter().find(|(origin, _)| same_origin(&url, origin)) else { return };
+        let call = std::panic::AssertUnwindSafe(|| handler(&Request::new(&method, &url)));
+        let response = std::panic::catch_unwind(call).unwrap_or_else(|_| Response::new(500, "text/plain; charset=utf-8", "the app's handler panicked"));
+        let mut headers = format!("Content-Type: {}", response.content_type);
+        for (name, value) in &response.headers {
+            headers.push_str(&format!("\r\n{name}: {value}"));
+        }
+        let (headers, reason) = (wide(&headers), wide(response.reason()));
+        let environment = shared.environment.borrow();
+        let Some(environment) = environment.as_ref() else { return };
+        let Ok(len) = u32::try_from(response.body.len()) else { return };
+        // SAFETY: the bytes are live for the call, which copies them; the
+        // stream comes with a reference of its own.
+        let Some(stream) = (unsafe { Com::own(SHCreateMemStream(response.body.as_ptr(), len)) }) else { return };
+        // SAFETY: an ICoreWebView2Environment, the stream, NUL-terminated
+        // strings it copies, and a slot for the response, which comes with a
+        // reference of its own; the arguments take theirs.
+        unsafe {
+            let mut out = null_mut();
+            (environment.get::<Environment>().create_web_resource_response)(environment.0, stream.0, i32::from(response.status), reason.as_ptr(), headers.as_ptr(), &mut out);
+            if let Some(out) = Com::own(out) {
+                (table::<WebResourceRequestedArgs>(args).put_response)(args, out.0);
+            }
         }
     })
 }
