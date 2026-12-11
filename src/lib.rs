@@ -64,8 +64,12 @@ mod windows;
 #[cfg(windows)]
 use windows as platform;
 
+pub mod scheme;
+
+use scheme::Scheme;
 use std::io;
 use std::path::PathBuf;
+use std::rc::Rc;
 use wisp::Proxy;
 
 /// How to open a webview window.
@@ -80,6 +84,7 @@ pub struct WebviewOptions {
     pub(crate) incognito: bool,
     pub(crate) data_dir: Option<PathBuf>,
     pub(crate) devtools: bool,
+    pub(crate) schemes: Vec<Scheme>,
 }
 
 impl WebviewOptions {
@@ -95,6 +100,7 @@ impl WebviewOptions {
             incognito: false,
             data_dir: None,
             devtools: false,
+            schemes: Vec::new(),
         }
     }
     /// The size of the page area, in logical pixels.
@@ -140,6 +146,20 @@ impl WebviewOptions {
     /// Let the user open the engine's developer tools.
     pub fn devtools(mut self, on: bool) -> Self {
         self.devtools = on;
+        self
+    }
+    /// Answer the addresses of the scheme `name` with `handler`, in the
+    /// window's thread, with no network port. [`scheme::url`] gives an
+    /// address under it and [`scheme::origin`] its origin, which stays the
+    /// same between runs; [`scheme::serve`] serves files built into the
+    /// app. `name` is lowercase ASCII, starts with a letter, and is not one
+    /// the engines keep, such as `http` or `file`; [`Webview::open`] refuses
+    /// any other.
+    ///
+    /// The navigation policy still decides whether the window may show the
+    /// scheme's pages, and `wisp.invoke` answers them only when it does.
+    pub fn scheme(mut self, name: impl Into<String>, handler: impl Fn(&scheme::Request) -> scheme::Response + 'static) -> Self {
+        self.schemes.push(Scheme { name: name.into(), handler: Rc::new(handler) });
         self
     }
 }
@@ -200,6 +220,9 @@ impl Webview {
         proxy: Proxy<M>,
         to_message: impl Fn(Event) -> M + 'static,
     ) -> io::Result<Webview> {
+        if let Some(bad) = options.schemes.iter().find(|s| !scheme::valid_name(&s.name)) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{:?} cannot be an app's scheme", bad.name)));
+        }
         let hooks = Hooks { emit: Box::new(move |event| proxy.send(to_message(event))), allow: Box::new(allow) };
         Ok(Webview { view: platform::View::open(&options, hooks)? })
     }

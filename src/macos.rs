@@ -7,6 +7,7 @@
 //! events, and the run loop serves WebKit while it waits. One object of a
 //! class made here is the window's, the view's and the page's delegate.
 
+use crate::scheme::{Handler as SchemeHandler, Request, Response};
 use crate::{Event, Hooks, WebviewOptions, bridge_script, init_script};
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -37,6 +38,7 @@ const BACKING_BUFFERED: usize = 2;
 const INJECT_AT_DOCUMENT_START: isize = 0;
 const POLICY_CANCEL: isize = 0;
 const POLICY_ALLOW: isize = 1;
+const MODAL_RESPONSE_OK: isize = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -59,13 +61,14 @@ struct NSRect {
     size: NSSize,
 }
 
-/// The start of a block (the ABI's `Block_layout`): enough to call one.
+/// The start of a block (the ABI's `Block_layout`) that takes an `A`:
+/// enough to call one.
 #[repr(C)]
-struct Block {
+struct Block<A> {
     isa: *const c_void,
     flags: c_int,
     reserved: c_int,
-    invoke: unsafe extern "C" fn(*mut Block, isize),
+    invoke: unsafe extern "C" fn(*mut Block<A>, A),
 }
 
 #[link(name = "objc")]
@@ -226,6 +229,7 @@ fn delegate_class() -> Id {
             add(c"userContentController:didReceiveScriptMessage:", did_receive_message as *const c_void, "v@:@@");
             add(c"windowShouldClose:", window_should_close as *const c_void, &format!("{BOOL_ENC}@:@"));
             add(c"windowWillClose:", window_will_close as *const c_void, "v@:@");
+            add(c"webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:", run_open_panel as *const c_void, "v@:@@@@?");
             for name in [c"WKNavigationDelegate", c"WKUIDelegate", c"WKScriptMessageHandler", c"NSWindowDelegate"] {
                 let p = objc_getProtocol(name.as_ptr());
                 if !p.is_null() {
@@ -238,6 +242,31 @@ fn delegate_class() -> Id {
     }) as Id
 }
 
+/// The class of the objects that answer the app's schemes, made once per
+/// process.
+fn scheme_class() -> Id {
+    static CLASS: OnceLock<usize> = OnceLock::new();
+    *CLASS.get_or_init(|| {
+        // SAFETY: as for the delegate class.
+        unsafe {
+            let cls = objc_allocateClassPair(class(c"NSObject"), c"WispWebviewSchemeHandler".as_ptr(), 0);
+            class_addMethod(cls, sel(c"webView:startURLSchemeTask:"), start_scheme_task as *const c_void, c"v@:@@".as_ptr());
+            class_addMethod(cls, sel(c"webView:stopURLSchemeTask:"), stop_scheme_task as *const c_void, c"v@:@@".as_ptr());
+            let p = objc_getProtocol(c"WKURLSchemeHandler".as_ptr());
+            if !p.is_null() {
+                class_addProtocol(cls, p);
+            }
+            objc_registerClassPair(cls);
+            cls as usize
+        }
+    }) as Id
+}
+
+thread_local! {
+    /// The app's scheme handlers, by the object that answers for each.
+    static SCHEMES: RefCell<Vec<(usize, SchemeHandler)>> = const { RefCell::new(Vec::new()) };
+}
+
 /// What the delegate methods of one webview reach.
 struct Shared {
     hooks: Hooks,
@@ -245,6 +274,8 @@ struct Shared {
     window: Cell<Id>,
     view: Cell<Id>,
     delegate: Id,
+    /// The objects answering the app's schemes, forgotten on close.
+    schemes: Vec<usize>,
 }
 
 thread_local! {
@@ -277,6 +308,7 @@ impl Shared {
             let _: Id = send!(view, c"autorelease");
             let _: Id = send!(window, c"autorelease");
             VIEWS.with_borrow_mut(|v| v.retain(|(d, s)| *d != self.delegate as usize && s.strong_count() > 0));
+            SCHEMES.with_borrow_mut(|s| s.retain(|(o, _)| !self.schemes.contains(o)));
             let _: Id = send!(self.delegate, c"autorelease");
         }
         self.hooks.emit(Event::Closed);
@@ -310,6 +342,16 @@ impl View {
             if options.incognito {
                 let store: Id = send!(class(c"WKWebsiteDataStore"), c"nonPersistentDataStore");
                 call!(configuration, c"setWebsiteDataStore:", store);
+            }
+            // The app's schemes: the configuration keeps each answering
+            // object, and the view keeps the configuration.
+            let mut schemes = Vec::new();
+            for scheme in &options.schemes {
+                let answer: Id = send!(scheme_class(), c"new");
+                SCHEMES.with_borrow_mut(|s| s.push((answer as usize, scheme.handler.clone())));
+                schemes.push(answer as usize);
+                call!(configuration, c"setURLSchemeHandler:forURLScheme:", answer, ns_string(&scheme.name));
+                call!(answer, c"release");
             }
             let content: Id = send!(configuration, c"userContentController");
             call!(content, c"addScriptMessageHandler:name:", delegate, ns_string("wisp"));
@@ -345,7 +387,7 @@ impl View {
                 call!(window, c"setContentMinSize:", NSSize { width: w, height: h });
             }
 
-            let shared = Rc::new(Shared { hooks, window: Cell::new(window), view: Cell::new(view), delegate });
+            let shared = Rc::new(Shared { hooks, window: Cell::new(window), view: Cell::new(view), delegate, schemes });
             VIEWS.with_borrow_mut(|v| v.push((delegate as usize, Rc::downgrade(&shared))));
             call!(window, c"setDelegate:", delegate);
             call!(window, c"center");
@@ -406,7 +448,7 @@ impl Drop for View {
 // The delegate's methods. WebKit and AppKit call them on the main thread
 // with live arguments.
 
-extern "C" fn decide_policy(this: Id, _: Sel, _view: Id, action: Id, handler: *mut Block) {
+extern "C" fn decide_policy(this: Id, _: Sel, _view: Id, action: Id, handler: *mut Block<isize>) {
     let mut policy = POLICY_CANCEL;
     if let Some(shared) = shared_of(this) {
         // SAFETY: a WKNavigationAction; nil answers nil throughout.
@@ -484,3 +526,59 @@ extern "C" fn window_will_close(this: Id, _: Sel, _notification: Id) {
         shared.closed();
     }
 }
+
+/// A file input asked for files: WebKit shows no panel itself, so this
+/// shows the open panel, modal, as the page's input asks (several files,
+/// folders), and gives WebKit what was chosen, or nil when cancelled.
+extern "C" fn run_open_panel(_this: Id, _: Sel, _view: Id, parameters: Id, _frame: Id, handler: *mut Block<Id>) {
+    let _pool = Pool::new();
+    // SAFETY: WKOpenPanelParameters answers both properties (folders from
+    // macOS 10.13.4, so asked first); NSOpenPanel's methods take and return
+    // these types; the URLs are autoreleased into the pool, which outlives
+    // the handler's call.
+    let urls: Id = unsafe {
+        let panel: Id = send!(class(c"NSOpenPanel"), c"openPanel");
+        call!(panel, c"setCanChooseFiles:", YES);
+        let multiple: Bool = send!(parameters, c"allowsMultipleSelection");
+        call!(panel, c"setAllowsMultipleSelection:", multiple);
+        let can: Bool = send!(parameters, c"respondsToSelector:", sel(c"allowsDirectories"));
+        let folders: Bool = if can != NO { send!(parameters, c"allowsDirectories") } else { NO };
+        call!(panel, c"setCanChooseDirectories:", folders);
+        let answer: isize = send!(panel, c"runModal");
+        if answer == MODAL_RESPONSE_OK { send!(panel, c"URLs") } else { NIL }
+    };
+    // SAFETY: WebKit's completion handler, a block taking an NSArray of
+    // NSURL or nil, called once.
+    unsafe { ((*handler).invoke)(handler, urls) };
+}
+
+extern "C" fn start_scheme_task(this: Id, _: Sel, _view: Id, task: Id) {
+    let Some(handler) = SCHEMES.with_borrow(|s| s.iter().find(|(o, _)| *o == this as usize).map(|(_, h)| h.clone())) else { return };
+    let _pool = Pool::new();
+    // SAFETY: a live WKURLSchemeTask, answered once here: a response, its
+    // data, then the end. Every object made is autoreleased into the pool
+    // or released after use.
+    unsafe {
+        let request: Id = send!(task, c"request");
+        let url: Id = send!(request, c"URL");
+        let method = rust_string(send!(request, c"HTTPMethod"));
+        let call = std::panic::AssertUnwindSafe(|| handler(&Request::new(&method, &url_string(url))));
+        let response = std::panic::catch_unwind(call).unwrap_or_else(|_| Response::new(500, "text/plain; charset=utf-8", "the app's handler panicked"));
+        let fields: Id = send!(class(c"NSMutableDictionary"), c"dictionary");
+        call!(fields, c"setObject:forKey:", ns_string(&response.content_type), ns_string("Content-Type"));
+        call!(fields, c"setObject:forKey:", ns_string(&response.body.len().to_string()), ns_string("Content-Length"));
+        for (name, value) in &response.headers {
+            call!(fields, c"setObject:forKey:", ns_string(value), ns_string(name));
+        }
+        let reply: Id = send!(class(c"NSHTTPURLResponse"), c"alloc");
+        let reply: Id = send!(reply, c"initWithURL:statusCode:HTTPVersion:headerFields:", url, response.status as isize, ns_string("HTTP/1.1"), fields);
+        call!(task, c"didReceiveResponse:", reply);
+        call!(reply, c"release");
+        let data: Id = send!(class(c"NSData"), c"dataWithBytes:length:", response.body.as_ptr() as *const c_void, response.body.len());
+        call!(task, c"didReceiveData:", data);
+        call!(task, c"didFinish");
+    }
+}
+
+/// Every task is finished when it starts, so there is nothing to stop.
+extern "C" fn stop_scheme_task(_this: Id, _: Sel, _view: Id, _task: Id) {}

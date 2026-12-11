@@ -27,3 +27,11 @@ undocumented_unsafe_blocks = "warn"
 [[test]]
 name = "engine"
 harness = false
+
+[[test]]
+name = "scheme"
+harness = false
+
+[[test]]
+name = "file_input"
+harness = false

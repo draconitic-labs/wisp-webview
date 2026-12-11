@@ -9,6 +9,7 @@
 //! Signatures are those of the headers of WebKitGTK 2.54 (API 4.1), GTK
 //! 3.24 and GLib 2.86.
 
+use crate::scheme::{Handler, Request};
 use crate::{Event, Hooks, WebviewOptions, bridge_script, init_script};
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
@@ -22,6 +23,8 @@ use wisp::ext::{LoopSource, PollFd, add_loop_source};
 type Ptr = *mut c_void;
 type GBool = c_int;
 type Notify = unsafe extern "C" fn(Ptr, Ptr);
+type DestroyNotify = unsafe extern "C" fn(Ptr);
+type SchemeRequest = unsafe extern "C" fn(Ptr, Ptr);
 type AsyncReady = unsafe extern "C" fn(Ptr, Ptr, Ptr);
 
 const FALSE: GBool = 0;
@@ -34,6 +37,7 @@ const INJECT_AT_DOCUMENT_START: c_int = 0;
 const POLICY_NAVIGATION: c_int = 0;
 const POLICY_NEW_WINDOW: c_int = 1;
 const LOAD_FINISHED: c_int = 3;
+const SOUP_MESSAGE_HEADERS_RESPONSE: c_int = 1;
 
 unsafe extern "C" {
     fn dlopen(file: *const c_char, mode: c_int) -> Ptr;
@@ -117,7 +121,15 @@ api! {
         g_main_context_check: fn(Ptr, c_int, *mut PollFd, c_int) -> GBool;
         g_main_context_dispatch: fn(Ptr);
         g_set_prgname: fn(*const c_char);
+        g_malloc: fn(usize) -> Ptr;
         g_free: fn(Ptr);
+    }
+    c"libgio-2.0.so.0" {
+        g_memory_input_stream_new_from_data: fn(Ptr, isize, Option<DestroyNotify>) -> Ptr;
+    }
+    c"libsoup-3.0.so.0" {
+        soup_message_headers_new: fn(c_int) -> Ptr;
+        soup_message_headers_append: fn(Ptr, *const c_char, *const c_char);
     }
     c"libgobject-2.0.so.0" {
         g_signal_connect_data: fn(Ptr, *const c_char, Ptr, Ptr, Option<Notify>, c_uint) -> c_ulong;
@@ -161,6 +173,17 @@ api! {
         webkit_navigation_action_get_request: fn(Ptr) -> Ptr;
         webkit_uri_request_get_uri: fn(Ptr) -> *const c_char;
         webkit_policy_decision_ignore: fn(Ptr);
+        webkit_web_context_register_uri_scheme: fn(Ptr, *const c_char, SchemeRequest, Ptr, Option<DestroyNotify>);
+        webkit_web_context_get_security_manager: fn(Ptr) -> Ptr;
+        webkit_security_manager_register_uri_scheme_as_secure: fn(Ptr, *const c_char);
+        webkit_security_manager_register_uri_scheme_as_cors_enabled: fn(Ptr, *const c_char);
+        webkit_uri_scheme_request_get_uri: fn(Ptr) -> *const c_char;
+        webkit_uri_scheme_request_get_http_method: fn(Ptr) -> *const c_char;
+        webkit_uri_scheme_request_finish_with_response: fn(Ptr, Ptr);
+        webkit_uri_scheme_response_new: fn(Ptr, i64) -> Ptr;
+        webkit_uri_scheme_response_set_status: fn(Ptr, c_uint, *const c_char);
+        webkit_uri_scheme_response_set_content_type: fn(Ptr, *const c_char);
+        webkit_uri_scheme_response_set_http_headers: fn(Ptr, Ptr);
     }
 }
 
@@ -286,6 +309,7 @@ impl View {
             _ => None,
         };
         let px = |v: f64| v.round().clamp(1.0, f64::from(c_int::MAX)) as c_int;
+        let schemes = options.schemes.iter().map(|s| Ok((text(&s.name)?, s.handler.clone()))).collect::<io::Result<Vec<_>>>()?;
 
         // SAFETY: GTK was started on this thread. Every pointer passed is
         // either one GTK or WebKit just returned or a NUL-terminated string
@@ -308,6 +332,15 @@ impl View {
                 // A context of its own, with WebKit's default folders.
                 (api.webkit_web_context_new)()
             };
+            // Before anything loads: the app's schemes, each a secure origin
+            // whose pages may fetch from it.
+            let security = (api.webkit_web_context_get_security_manager)(context);
+            for (name, handler) in schemes {
+                let data = Box::into_raw(Box::new(handler)) as Ptr;
+                (api.webkit_web_context_register_uri_scheme)(context, name.as_ptr(), on_scheme_request, data, Some(drop_handler));
+                (api.webkit_security_manager_register_uri_scheme_as_secure)(security, name.as_ptr());
+                (api.webkit_security_manager_register_uri_scheme_as_cors_enabled)(security, name.as_ptr());
+            }
             let view = (api.webkit_web_view_new_with_context)(context);
             (api.g_object_unref)(context);
             let settings = (api.webkit_web_view_get_settings)(view);
@@ -512,5 +545,48 @@ unsafe extern "C" fn on_message(_content: Ptr, result: Ptr, data: Ptr) {
         (api.g_free)(raw as Ptr);
         let page = copy((api.webkit_web_view_get_uri)(view));
         shared.hooks.message(&page, &text);
+    }
+}
+
+unsafe extern "C" fn drop_handler(data: Ptr) {
+    // SAFETY: the box `open` leaked for one scheme, dropped once, when the
+    // context lets the scheme go.
+    drop(unsafe { Box::from_raw(data as *mut Handler) });
+}
+
+unsafe extern "C" fn on_scheme_request(request: Ptr, data: Ptr) {
+    let Ok(api) = api() else { return };
+    // SAFETY: the handler box registered with the scheme, alive while the
+    // context is; `request` is WebKit's live request, answered once below.
+    unsafe {
+        let handler = &*(data as *const Handler);
+        let url = copy((api.webkit_uri_scheme_request_get_uri)(request));
+        let method = copy((api.webkit_uri_scheme_request_get_http_method)(request));
+        let call = std::panic::AssertUnwindSafe(|| handler(&Request::new(&method, &url)));
+        let response = std::panic::catch_unwind(call).unwrap_or_else(|_| crate::scheme::Response::new(500, "text/plain; charset=utf-8", "the app's handler panicked"));
+        let len = response.body.len();
+        // GLib owns the copy and frees it with the stream.
+        let buffer = (api.g_malloc)(len.max(1));
+        std::ptr::copy_nonoverlapping(response.body.as_ptr(), buffer as *mut u8, len);
+        let stream = (api.g_memory_input_stream_new_from_data)(buffer, len as isize, Some(api.g_free));
+        let reply = (api.webkit_uri_scheme_response_new)(stream, len as i64);
+        (api.g_object_unref)(stream);
+        let reason = CString::new(response.reason()).unwrap_or_default();
+        (api.webkit_uri_scheme_response_set_status)(reply, c_uint::from(response.status), reason.as_ptr());
+        if let Ok(kind) = CString::new(response.content_type.as_str()) {
+            (api.webkit_uri_scheme_response_set_content_type)(reply, kind.as_ptr());
+        }
+        if !response.headers.is_empty() {
+            let headers = (api.soup_message_headers_new)(SOUP_MESSAGE_HEADERS_RESPONSE);
+            for (name, value) in &response.headers {
+                if let (Ok(name), Ok(value)) = (CString::new(name.as_str()), CString::new(value.as_str())) {
+                    (api.soup_message_headers_append)(headers, name.as_ptr(), value.as_ptr());
+                }
+            }
+            // The response takes the headers.
+            (api.webkit_uri_scheme_response_set_http_headers)(reply, headers);
+        }
+        (api.webkit_uri_scheme_request_finish_with_response)(request, reply);
+        (api.g_object_unref)(reply);
     }
 }
