@@ -22,7 +22,7 @@ jobs:
       # against: the add-on needs no development packages.
       - name: WebKitGTK and Xvfb
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-0 webkit2gtk-driver xvfb openbox
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-0 webkitgtk-webdriver xvfb openbox
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       # The engine test skips itself without a display unless this is set, so here a
