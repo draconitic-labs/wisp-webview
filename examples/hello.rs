@@ -80,7 +80,7 @@ impl App for Hello {
                     Event::CloseRequested => web.close(),
                     Event::Closed => cx.quit(),
                     Event::Failed(why) => eprintln!("hello: {why}"),
-                    Event::Loaded { .. } | Event::Blocked { .. } => {}
+                    _ => {}
                 }
             }
         }

@@ -33,6 +33,7 @@ mod mac {
 <label for="f">choose a file</label><input id="f" type="file" style="display:none">
 <script>
 const f = document.getElementById("f");
+document.querySelector("label").addEventListener("click", () => wisp.invoke("clicked", null));
 f.addEventListener("cancel", () => wisp.invoke("cancelled", null));
 f.addEventListener("change", async () => {
   const file = f.files[0];
@@ -113,17 +114,28 @@ wisp.invoke("ready", null);
         }
     }
 
+    /// Click the page until a panel is open (its Cancel button shows it),
+    /// at most three times.
+    fn open_panel(name: &str) {
+        for attempt in 1..=3 {
+            post::click_screen_centre();
+            pause(2500);
+            let open = ax::has_button("Cancel");
+            println!("driver: {name}, click {attempt}: panel {}", if open { "open" } else { "not open" });
+            shot(&format!("{name}-{attempt}"));
+            if open {
+                return;
+            }
+        }
+    }
+
     /// Click the page, cancel the panel, click again, and choose the file.
     fn driver() {
         pause(1500);
-        post::click_screen_centre();
-        pause(2500);
-        shot("1-panel");
+        open_panel("1-panel");
         post::key(post::ESCAPE, 0);
         pause(1500);
-        post::click_screen_centre();
-        pause(2500);
-        shot("2-panel-again");
+        open_panel("2-panel-again");
         post::key(post::G, post::COMMAND | post::SHIFT);
         pause(1500);
         post::type_text(&format!("{DIR}/pick.txt"));
@@ -336,6 +348,13 @@ wisp.invoke("ready", null);
                 }
             }
             None
+        }
+
+        /// Whether any window of this app has a button titled `title`.
+        pub fn has_button(title: &str) -> bool {
+            // SAFETY: an element for this process.
+            let app = Cf(unsafe { AXUIElementCreateApplication(std::process::id() as i32) });
+            children(&app, "AXWindows").iter().any(|w| find(w, title, 12).is_some())
         }
 
         pub fn press_button(title: &str) -> String {

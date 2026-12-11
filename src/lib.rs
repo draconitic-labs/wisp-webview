@@ -85,6 +85,10 @@ pub struct WebviewOptions {
     pub(crate) data_dir: Option<PathBuf>,
     pub(crate) devtools: bool,
     pub(crate) schemes: Vec<Scheme>,
+    pub(crate) decorations: bool,
+    pub(crate) position: Option<(f64, f64)>,
+    pub(crate) always_on_top: bool,
+    pub(crate) background: Option<[u8; 4]>,
 }
 
 impl WebviewOptions {
@@ -101,6 +105,10 @@ impl WebviewOptions {
             data_dir: None,
             devtools: false,
             schemes: Vec::new(),
+            decorations: true,
+            position: None,
+            always_on_top: false,
+            background: None,
         }
     }
     /// The size of the page area, in logical pixels.
@@ -162,10 +170,50 @@ impl WebviewOptions {
         self.schemes.push(Scheme { name: name.into(), handler: Rc::new(handler) });
         self
     }
+    /// Whether the system draws the window's title bar and frame. Without
+    /// them the page draws its own title bar, and calls on
+    /// [`Webview::start_drag`] to move the window.
+    pub fn decorations(mut self, on: bool) -> Self {
+        self.decorations = on;
+        self
+    }
+    /// Where the window's top left corner goes, in logical pixels on the
+    /// desktop, instead of where the system would put it. Wayland lets no
+    /// app place its windows, so there it is ignored.
+    pub fn position(mut self, x: f64, y: f64) -> Self {
+        self.position = Some((x, y));
+        self
+    }
+    /// Keep the window above others.
+    pub fn always_on_top(mut self, on: bool) -> Self {
+        self.always_on_top = on;
+        self
+    }
+    /// The colour behind the page, shown before it paints and where it is
+    /// transparent: red, green, blue and alpha.
+    pub fn background(mut self, rgba: [u8; 4]) -> Self {
+        self.background = Some(rgba);
+        self
+    }
+}
+
+/// A rectangle on the desktop, in logical pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Area {
+    /// The left edge.
+    pub x: f64,
+    /// The top edge.
+    pub y: f64,
+    /// The width.
+    pub width: f64,
+    /// The height.
+    pub height: f64,
 }
 
 /// What happens in a webview, delivered to the app as its own message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// More kinds may come in later versions, so a `match` needs a `_` arm.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Event {
     /// The user asked to close the window, or the app called
     /// [`Webview::request_close`]. The window stays open until the app
@@ -188,6 +236,22 @@ pub enum Event {
     },
     /// The web engine failed, for example when its content process ended.
     Failed(String),
+    /// The window moved; its top left corner is now here, in logical pixels.
+    /// Wayland does not tell apps where their windows are, so there this
+    /// never comes.
+    Moved {
+        /// The left edge.
+        x: f64,
+        /// The top edge.
+        y: f64,
+    },
+    /// The page area changed size, in logical pixels.
+    Resized {
+        /// The width.
+        width: f64,
+        /// The height.
+        height: f64,
+    },
 }
 
 /// A call from the page: `wisp.invoke(command, args)`.
@@ -256,6 +320,88 @@ impl Webview {
     /// Change the window's title.
     pub fn set_title(&self, title: &str) {
         self.view.set_title(title);
+    }
+
+    /// The size of the page area, in logical pixels; `None` once closed.
+    pub fn size(&self) -> Option<(f64, f64)> {
+        self.view.size()
+    }
+
+    /// Make the page area this size, in logical pixels.
+    pub fn set_size(&self, width: f64, height: f64) {
+        self.view.set_size(width, height);
+    }
+
+    /// Where the window's top left corner is, in logical pixels on the
+    /// desktop; `None` once closed, and on Wayland, which does not say.
+    pub fn position(&self) -> Option<(f64, f64)> {
+        self.view.position()
+    }
+
+    /// Move the window's top left corner here, in logical pixels on the
+    /// desktop. Wayland lets no app place its windows, so there it does
+    /// nothing.
+    pub fn set_position(&self, x: f64, y: f64) {
+        self.view.set_position(x, y);
+    }
+
+    /// The smallest size the user can make the page area, in logical pixels.
+    pub fn set_min_size(&self, width: f64, height: f64) {
+        self.view.set_min_size(width, height);
+    }
+
+    /// Fill the screen, or stop.
+    pub fn set_fullscreen(&self, on: bool) {
+        self.view.set_fullscreen(on);
+    }
+
+    /// Whether the window fills the screen.
+    pub fn is_fullscreen(&self) -> bool {
+        self.view.is_fullscreen()
+    }
+
+    /// Maximize the window, or restore it.
+    pub fn set_maximized(&self, on: bool) {
+        self.view.set_maximized(on);
+    }
+
+    /// Whether the window is maximized.
+    pub fn is_maximized(&self) -> bool {
+        self.view.is_maximized()
+    }
+
+    /// Minimize the window.
+    pub fn minimize(&self) {
+        self.view.minimize();
+    }
+
+    /// Keep the window above others, or stop.
+    pub fn set_always_on_top(&self, on: bool) {
+        self.view.set_always_on_top(on);
+    }
+
+    /// Show the window and bring it to the front with the keyboard's focus,
+    /// as far as the system lets an app.
+    pub fn focus(&self) {
+        self.view.focus();
+    }
+
+    /// Move the window with the pointer while its button is held: for a
+    /// page that draws its own title bar, called when the button goes down
+    /// on it.
+    pub fn start_drag(&self) {
+        self.view.start_drag();
+    }
+
+    /// Physical pixels per logical pixel on the window's screen.
+    pub fn scale_factor(&self) -> f64 {
+        self.view.scale_factor()
+    }
+
+    /// The part of the window's screen that panels and docks leave free, in
+    /// logical pixels on the desktop.
+    pub fn work_area(&self) -> Option<Area> {
+        self.view.work_area()
     }
 }
 

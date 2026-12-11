@@ -8,7 +8,7 @@
 //! class made here is the window's, the view's and the page's delegate.
 
 use crate::scheme::{Handler as SchemeHandler, Request, Response};
-use crate::{Event, Hooks, WebviewOptions, bridge_script, init_script};
+use crate::{Area, Event, Hooks, WebviewOptions, bridge_script, init_script};
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io;
@@ -39,6 +39,14 @@ const INJECT_AT_DOCUMENT_START: isize = 0;
 const POLICY_CANCEL: isize = 0;
 const POLICY_ALLOW: isize = 1;
 const MODAL_RESPONSE_OK: isize = 1;
+const STYLE_FULLSCREEN: usize = 1 << 14;
+const STYLE_FULL_SIZE_CONTENT: usize = 1 << 15;
+const COLLECTION_FULLSCREEN_PRIMARY: usize = 1 << 7;
+const TITLE_HIDDEN: isize = 1;
+const FLOATING_LEVEL: isize = 3;
+const NORMAL_LEVEL: isize = 0;
+const EVENT_LEFT_UP: usize = 2;
+const MASK_LEFT_UP_OR_DRAGGED: u64 = (1 << 2) | (1 << 6);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -81,6 +89,32 @@ unsafe extern "C" {
     fn objc_registerClassPair(cls: Id);
     fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const c_char) -> Bool;
     fn class_addProtocol(cls: Id, protocol: Id) -> Bool;
+}
+
+// An NSRect comes back through memory on x86_64, where the runtime's
+// `objc_msgSend_stret` returns it; Rust's C ABI passes the hidden return
+// pointer as that function expects.
+#[cfg(target_arch = "x86_64")]
+#[link(name = "objc")]
+unsafe extern "C" {
+    fn objc_msgSend_stret();
+}
+
+/// `[recv name]` for a method that returns an NSRect.
+///
+/// # Safety
+/// `recv` is a live object whose method `name` takes nothing and returns an
+/// NSRect.
+unsafe fn rect(recv: Id, name: &CStr) -> NSRect {
+    #[cfg(target_arch = "x86_64")]
+    let imp = objc_msgSend_stret as unsafe extern "C" fn();
+    #[cfg(not(target_arch = "x86_64"))]
+    let imp = objc_msgSend as unsafe extern "C" fn();
+    // SAFETY: as the caller vouches; see above for the entry point.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> NSRect = std::mem::transmute_copy(&imp);
+        f(recv, sel(name))
+    }
 }
 
 #[link(name = "Foundation", kind = "framework")]
@@ -152,6 +186,27 @@ macro_rules! call {
     ($obj:expr, $sel:literal $(, $arg:expr)* $(,)?) => {{
         let () = msg($obj, $sel, ($($arg,)*));
     }};
+}
+
+/// The height of the primary screen, which macOS's desktop coordinates
+/// (origin at its bottom left, y up) turn on.
+fn primary_height() -> f64 {
+    // SAFETY: NSScreen's class methods; the first screen is the primary,
+    // and an empty list answers nil, whose frame is zero.
+    unsafe {
+        let screens: Id = send!(class(c"NSScreen"), c"screens");
+        let count: usize = send!(screens, c"count");
+        if count == 0 {
+            return 0.0;
+        }
+        let first: Id = send!(screens, c"objectAtIndex:", 0usize);
+        rect(first, c"frame").size.height
+    }
+}
+
+/// A rectangle in macOS's desktop coordinates as one from the top left.
+fn top_left(r: NSRect) -> Area {
+    Area { x: r.origin.x, y: primary_height() - (r.origin.y + r.size.height), width: r.size.width, height: r.size.height }
 }
 
 /// An autorelease pool for the time it lives.
@@ -229,6 +284,8 @@ fn delegate_class() -> Id {
             add(c"userContentController:didReceiveScriptMessage:", did_receive_message as *const c_void, "v@:@@");
             add(c"windowShouldClose:", window_should_close as *const c_void, &format!("{BOOL_ENC}@:@"));
             add(c"windowWillClose:", window_will_close as *const c_void, "v@:@");
+            add(c"windowDidMove:", window_did_move as *const c_void, "v@:@");
+            add(c"windowDidResize:", window_did_resize as *const c_void, "v@:@");
             add(c"webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:", run_open_panel as *const c_void, "v@:@@@@?");
             for name in [c"WKNavigationDelegate", c"WKUIDelegate", c"WKScriptMessageHandler", c"NSWindowDelegate"] {
                 let p = objc_getProtocol(name.as_ptr());
@@ -288,6 +345,30 @@ fn shared_of(delegate: Id) -> Option<Rc<Shared>> {
 }
 
 impl Shared {
+    /// The page area's size.
+    fn size(&self) -> Option<(f64, f64)> {
+        let window = self.window.get();
+        if window.is_null() {
+            return None;
+        }
+        let _pool = Pool::new();
+        // SAFETY: a live window's content view.
+        let r = unsafe { rect(send!(window, c"contentView"), c"frame") };
+        Some((r.size.width, r.size.height))
+    }
+
+    /// The window's top left corner.
+    fn position(&self) -> Option<(f64, f64)> {
+        let window = self.window.get();
+        if window.is_null() {
+            return None;
+        }
+        let _pool = Pool::new();
+        // SAFETY: a live window.
+        let a = top_left(unsafe { rect(window, c"frame") });
+        Some((a.x, a.y))
+    }
+
     /// The window has closed: let go of everything and tell the app.
     fn closed(&self) {
         let window = self.window.replace(NIL);
@@ -378,11 +459,38 @@ impl View {
             call!(view, c"setNavigationDelegate:", delegate);
             call!(view, c"setUIDelegate:", delegate);
 
+            let style = if options.decorations { WINDOW_STYLE } else { WINDOW_STYLE | STYLE_FULL_SIZE_CONTENT };
             let window: Id = send!(class(c"NSWindow"), c"alloc");
-            let window: Id = send!(window, c"initWithContentRect:styleMask:backing:defer:", rect, WINDOW_STYLE, BACKING_BUFFERED, NO);
+            let window: Id = send!(window, c"initWithContentRect:styleMask:backing:defer:", rect, style, BACKING_BUFFERED, NO);
             call!(window, c"setReleasedWhenClosed:", NO);
             call!(window, c"setTitle:", ns_string(&options.title));
             call!(window, c"setContentView:", view);
+            call!(window, c"setCollectionBehavior:", COLLECTION_FULLSCREEN_PRIMARY);
+            if !options.decorations {
+                // Still titled, so it can take the keyboard, but the page
+                // fills it and no title bar or buttons show.
+                call!(window, c"setTitlebarAppearsTransparent:", YES);
+                call!(window, c"setTitleVisibility:", TITLE_HIDDEN);
+                for button in 0usize..3 {
+                    let b: Id = send!(window, c"standardWindowButton:", button);
+                    call!(b, c"setHidden:", YES);
+                }
+            }
+            if options.always_on_top {
+                call!(window, c"setLevel:", FLOATING_LEVEL);
+            }
+            if let Some([r, g, b, a]) = options.background {
+                let c = |v: u8| f64::from(v) / 255.0;
+                let colour: Id = send!(class(c"NSColor"), c"colorWithSRGBRed:green:blue:alpha:", c(r), c(g), c(b), c(a));
+                call!(window, c"setBackgroundColor:", colour);
+                // The page is see-through until it paints, so the colour shows.
+                let no: Id = send!(class(c"NSNumber"), c"numberWithBool:", NO);
+                call!(view, c"setValue:forKey:", no, ns_string("drawsBackground"));
+                let can: Bool = send!(view, c"respondsToSelector:", sel(c"setUnderPageBackgroundColor:"));
+                if can != NO {
+                    call!(view, c"setUnderPageBackgroundColor:", colour);
+                }
+            }
             if let Some((w, h)) = options.min_size {
                 call!(window, c"setContentMinSize:", NSSize { width: w, height: h });
             }
@@ -390,7 +498,10 @@ impl View {
             let shared = Rc::new(Shared { hooks, window: Cell::new(window), view: Cell::new(view), delegate, schemes });
             VIEWS.with_borrow_mut(|v| v.push((delegate as usize, Rc::downgrade(&shared))));
             call!(window, c"setDelegate:", delegate);
-            call!(window, c"center");
+            match options.position {
+                Some((x, y)) => call!(window, c"setFrameTopLeftPoint:", NSPoint { x, y: primary_height() - y }),
+                None => call!(window, c"center"),
+            }
             call!(window, c"makeKeyAndOrderFront:", NIL);
             let request: Id = send!(class(c"NSURLRequest"), c"requestWithURL:", url);
             let _: Id = send!(view, c"loadRequest:", request);
@@ -436,6 +547,130 @@ impl View {
             // SAFETY: a live window and a string it copies.
             unsafe { call!(window, c"setTitle:", ns_string(title)) };
         }
+    }
+
+    /// Run `f` with the live window in a pool, if it is still open.
+    fn with_window<R>(&self, f: impl FnOnce(Id) -> R) -> Option<R> {
+        let window = self.shared.window.get();
+        if window.is_null() {
+            return None;
+        }
+        let _pool = Pool::new();
+        Some(f(window))
+    }
+
+    pub(crate) fn size(&self) -> Option<(f64, f64)> {
+        self.shared.size()
+    }
+
+    pub(crate) fn set_size(&self, width: f64, height: f64) {
+        // SAFETY: a live window; setContentSize: takes an NSSize.
+        self.with_window(|w| unsafe { call!(w, c"setContentSize:", NSSize { width, height }) });
+    }
+
+    pub(crate) fn position(&self) -> Option<(f64, f64)> {
+        self.shared.position()
+    }
+
+    pub(crate) fn set_position(&self, x: f64, y: f64) {
+        let top = primary_height() - y;
+        // SAFETY: a live window; the point is in desktop coordinates.
+        self.with_window(|w| unsafe { call!(w, c"setFrameTopLeftPoint:", NSPoint { x, y: top }) });
+    }
+
+    pub(crate) fn set_min_size(&self, width: f64, height: f64) {
+        // SAFETY: a live window and an NSSize.
+        self.with_window(|w| unsafe { call!(w, c"setContentMinSize:", NSSize { width, height }) });
+    }
+
+    pub(crate) fn set_fullscreen(&self, on: bool) {
+        if self.is_fullscreen() != on {
+            // SAFETY: a live window; this toggles, so it is sent only to change.
+            self.with_window(|w| unsafe { call!(w, c"toggleFullScreen:", NIL) });
+        }
+    }
+
+    pub(crate) fn is_fullscreen(&self) -> bool {
+        // SAFETY: a live window's style mask.
+        self.with_window(|w| unsafe { send!(w, c"styleMask") }).is_some_and(|mask: usize| mask & STYLE_FULLSCREEN != 0)
+    }
+
+    pub(crate) fn set_maximized(&self, on: bool) {
+        if self.is_maximized() != on {
+            // SAFETY: a live window; zoom: toggles, so it is sent only to change.
+            self.with_window(|w| unsafe { call!(w, c"zoom:", NIL) });
+        }
+    }
+
+    pub(crate) fn is_maximized(&self) -> bool {
+        // SAFETY: a live window.
+        self.with_window(|w| unsafe { send!(w, c"isZoomed") }).is_some_and(|z: Bool| z != NO)
+    }
+
+    pub(crate) fn minimize(&self) {
+        // SAFETY: a live window.
+        self.with_window(|w| unsafe { call!(w, c"miniaturize:", NIL) });
+    }
+
+    pub(crate) fn set_always_on_top(&self, on: bool) {
+        // SAFETY: a live window and a window level.
+        self.with_window(|w| unsafe { call!(w, c"setLevel:", if on { FLOATING_LEVEL } else { NORMAL_LEVEL }) });
+    }
+
+    pub(crate) fn focus(&self) {
+        // SAFETY: a live window and the shared application.
+        self.with_window(|w| unsafe {
+            call!(w, c"deminiaturize:", NIL);
+            call!(w, c"makeKeyAndOrderFront:", NIL);
+            let app: Id = send!(class(c"NSApplication"), c"sharedApplication");
+            call!(app, c"activateIgnoringOtherApps:", YES);
+        });
+    }
+
+    /// The page's mouse-down has already gone to WebKit, so there is no
+    /// event to start AppKit's own drag from: follow the pointer here until
+    /// the button comes up, as a title bar would.
+    pub(crate) fn start_drag(&self) {
+        // SAFETY: on the main thread with a live window. The events taken
+        // are the drag's own, from the app's queue; every object is
+        // autoreleased into the pool.
+        self.with_window(|w| unsafe {
+            let buttons: usize = send!(class(c"NSEvent"), c"pressedMouseButtons");
+            if buttons & 1 == 0 {
+                return;
+            }
+            let start: NSPoint = send!(class(c"NSEvent"), c"mouseLocation");
+            let origin = rect(w, c"frame").origin;
+            let app: Id = send!(class(c"NSApplication"), c"sharedApplication");
+            let until: Id = send!(class(c"NSDate"), c"distantFuture");
+            let mode = ns_string("NSEventTrackingRunLoopMode");
+            loop {
+                let event: Id = send!(app, c"nextEventMatchingMask:untilDate:inMode:dequeue:", MASK_LEFT_UP_OR_DRAGGED, until, mode, YES);
+                if event.is_null() {
+                    break;
+                }
+                let at: NSPoint = send!(class(c"NSEvent"), c"mouseLocation");
+                call!(w, c"setFrameOrigin:", NSPoint { x: origin.x + at.x - start.x, y: origin.y + at.y - start.y });
+                let kind: usize = send!(event, c"type");
+                if kind == EVENT_LEFT_UP {
+                    break;
+                }
+            }
+        });
+    }
+
+    pub(crate) fn scale_factor(&self) -> f64 {
+        // SAFETY: a live window.
+        self.with_window(|w| unsafe { send!(w, c"backingScaleFactor") }).unwrap_or(1.0)
+    }
+
+    pub(crate) fn work_area(&self) -> Option<Area> {
+        // SAFETY: a live window's screen, nil when off every screen.
+        self.with_window(|w| unsafe {
+            let screen: Id = send!(w, c"screen");
+            (!screen.is_null()).then(|| top_left(rect(screen, c"visibleFrame")))
+        })
+        .flatten()
     }
 }
 
@@ -582,3 +817,19 @@ extern "C" fn start_scheme_task(this: Id, _: Sel, _view: Id, task: Id) {
 
 /// Every task is finished when it starts, so there is nothing to stop.
 extern "C" fn stop_scheme_task(_this: Id, _: Sel, _view: Id, _task: Id) {}
+
+extern "C" fn window_did_move(this: Id, _: Sel, _notification: Id) {
+    if let Some(shared) = shared_of(this)
+        && let Some((x, y)) = shared.position()
+    {
+        shared.hooks.emit(Event::Moved { x, y });
+    }
+}
+
+extern "C" fn window_did_resize(this: Id, _: Sel, _notification: Id) {
+    if let Some(shared) = shared_of(this)
+        && let Some((width, height)) = shared.size()
+    {
+        shared.hooks.emit(Event::Resized { width, height });
+    }
+}

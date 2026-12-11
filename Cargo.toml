@@ -35,3 +35,7 @@ harness = false
 [[test]]
 name = "file_input"
 harness = false
+
+[[test]]
+name = "window"
+harness = false

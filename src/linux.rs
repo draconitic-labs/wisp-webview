@@ -10,7 +10,7 @@
 //! 3.24 and GLib 2.86.
 
 use crate::scheme::{Handler, Request};
-use crate::{Event, Hooks, WebviewOptions, bridge_script, init_script};
+use crate::{Area, Event, Hooks, WebviewOptions, bridge_script, init_script};
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
 use std::io;
@@ -38,6 +38,26 @@ const POLICY_NAVIGATION: c_int = 0;
 const POLICY_NEW_WINDOW: c_int = 1;
 const LOAD_FINISHED: c_int = 3;
 const SOUP_MESSAGE_HEADERS_RESPONSE: c_int = 1;
+const GDK_WINDOW_STATE_FULLSCREEN: c_uint = 1 << 4;
+
+/// `GdkRectangle`.
+#[repr(C)]
+#[derive(Default)]
+struct GdkRect {
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+}
+
+/// `GdkRGBA`.
+#[repr(C)]
+struct GdkRgba {
+    red: f64,
+    green: f64,
+    blue: f64,
+    alpha: f64,
+}
 
 unsafe extern "C" {
     fn dlopen(file: *const c_char, mode: c_int) -> Ptr;
@@ -134,9 +154,17 @@ api! {
     c"libgobject-2.0.so.0" {
         g_signal_connect_data: fn(Ptr, *const c_char, Ptr, Ptr, Option<Notify>, c_uint) -> c_ulong;
         g_object_unref: fn(Ptr);
+        g_type_name_from_instance: fn(Ptr) -> *const c_char;
     }
     c"libgdk-3.so.0" {
         gdk_set_program_class: fn(*const c_char);
+        gdk_window_get_state: fn(Ptr) -> c_uint;
+        gdk_display_get_default: fn() -> Ptr;
+        gdk_display_get_default_seat: fn(Ptr) -> Ptr;
+        gdk_seat_get_pointer: fn(Ptr) -> Ptr;
+        gdk_device_get_position: fn(Ptr, *mut Ptr, *mut c_int, *mut c_int);
+        gdk_display_get_monitor_at_window: fn(Ptr, Ptr) -> Ptr;
+        gdk_monitor_get_workarea: fn(Ptr, *mut GdkRect);
     }
     c"libgtk-3.so.0" {
         gtk_init_check: fn(*mut c_int, *mut Ptr) -> GBool;
@@ -149,6 +177,22 @@ api! {
         gtk_widget_show_all: fn(Ptr);
         gtk_widget_grab_focus: fn(Ptr);
         gtk_widget_destroy: fn(Ptr);
+        gtk_widget_get_window: fn(Ptr) -> Ptr;
+        gtk_widget_get_scale_factor: fn(Ptr) -> c_int;
+        gtk_window_resize: fn(Ptr, c_int, c_int);
+        gtk_window_get_size: fn(Ptr, *mut c_int, *mut c_int);
+        gtk_window_move: fn(Ptr, c_int, c_int);
+        gtk_window_get_position: fn(Ptr, *mut c_int, *mut c_int);
+        gtk_window_fullscreen: fn(Ptr);
+        gtk_window_unfullscreen: fn(Ptr);
+        gtk_window_maximize: fn(Ptr);
+        gtk_window_unmaximize: fn(Ptr);
+        gtk_window_is_maximized: fn(Ptr) -> GBool;
+        gtk_window_iconify: fn(Ptr);
+        gtk_window_set_keep_above: fn(Ptr, GBool);
+        gtk_window_set_decorated: fn(Ptr, GBool);
+        gtk_window_present: fn(Ptr);
+        gtk_window_begin_move_drag: fn(Ptr, c_int, c_int, c_int, u32);
     }
     c"libjavascriptcoregtk-4.1.so.0" {
         jsc_value_is_string: fn(Ptr) -> GBool;
@@ -184,6 +228,7 @@ api! {
         webkit_uri_scheme_response_set_status: fn(Ptr, c_uint, *const c_char);
         webkit_uri_scheme_response_set_content_type: fn(Ptr, *const c_char);
         webkit_uri_scheme_response_set_http_headers: fn(Ptr, Ptr);
+        webkit_web_view_set_background_color: fn(Ptr, *const GdkRgba);
     }
 }
 
@@ -289,6 +334,54 @@ struct Shared {
     /// Null once the window is destroyed.
     window: Cell<Ptr>,
     view: Cell<Ptr>,
+    /// What the last Moved and Resized said, so each says only a change.
+    position: Cell<Option<(c_int, c_int)>>,
+    size: Cell<(c_int, c_int)>,
+}
+
+impl Shared {
+    /// The window, if it is still open.
+    fn window(&self) -> Option<Ptr> {
+        let window = self.window.get();
+        (!window.is_null()).then_some(window)
+    }
+
+    /// The window's GdkWindow, once it is shown.
+    fn gdk_window(&self) -> Option<Ptr> {
+        // SAFETY: a live GtkWindow.
+        self.window().map(|w| unsafe { (self.api.gtk_widget_get_window)(w) }).filter(|g| !g.is_null())
+    }
+
+    /// Where the window is, unless the display is Wayland's, which does not
+    /// say.
+    fn position(&self) -> Option<(c_int, c_int)> {
+        let window = self.window()?;
+        if wayland(self.api) {
+            return None;
+        }
+        let (mut x, mut y) = (0, 0);
+        // SAFETY: a live window and two slots.
+        unsafe { (self.api.gtk_window_get_position)(window, &mut x, &mut y) };
+        Some((x, y))
+    }
+
+    fn size(&self) -> Option<(c_int, c_int)> {
+        let window = self.window()?;
+        let (mut w, mut h) = (0, 0);
+        // SAFETY: a live window and two slots.
+        unsafe { (self.api.gtk_window_get_size)(window, &mut w, &mut h) };
+        Some((w, h))
+    }
+}
+
+/// Whether GDK is on Wayland.
+fn wayland(api: &Api) -> bool {
+    // SAFETY: GTK has started, so there is a default display, whose type
+    // name is a static string.
+    unsafe {
+        let display = (api.gdk_display_get_default)();
+        !display.is_null() && copy((api.g_type_name_from_instance)(display)).contains("Wayland")
+    }
 }
 
 pub(crate) struct View {
@@ -308,7 +401,6 @@ impl View {
             (false, Some(dir)) => Some((text(&dir.join("data").to_string_lossy())?, text(&dir.join("cache").to_string_lossy())?)),
             _ => None,
         };
-        let px = |v: f64| v.round().clamp(1.0, f64::from(c_int::MAX)) as c_int;
         let schemes = options.schemes.iter().map(|s| Ok((text(&s.name)?, s.handler.clone()))).collect::<io::Result<Vec<_>>>()?;
 
         // SAFETY: GTK was started on this thread. Every pointer passed is
@@ -361,10 +453,24 @@ impl View {
                 (api.gtk_widget_set_size_request)(view, px(w), px(h));
             }
             (api.gtk_container_add)(window, view);
+            if !options.decorations {
+                (api.gtk_window_set_decorated)(window, FALSE);
+            }
+            if options.always_on_top {
+                (api.gtk_window_set_keep_above)(window, TRUE);
+            }
+            if let Some((x, y)) = options.position {
+                (api.gtk_window_move)(window, x.round() as c_int, y.round() as c_int);
+            }
+            if let Some([r, g, b, a]) = options.background {
+                let c = |v: u8| f64::from(v) / 255.0;
+                (api.webkit_web_view_set_background_color)(view, &GdkRgba { red: c(r), green: c(g), blue: c(b), alpha: c(a) });
+            }
 
-            let shared = Rc::new(Shared { api, hooks, window: Cell::new(window), view: Cell::new(view) });
+            let shared = Rc::new(Shared { api, hooks, window: Cell::new(window), view: Cell::new(view), position: Cell::new(None), size: Cell::new((0, 0)) });
             connect(&shared, window, c"delete-event", on_delete as *const ());
             connect(&shared, window, c"destroy", on_destroy as *const ());
+            connect(&shared, window, c"configure-event", on_configure as *const ());
             connect(&shared, view, c"decide-policy", on_decide_policy as *const ());
             connect(&shared, view, c"load-changed", on_load_changed as *const ());
             connect(&shared, view, c"web-process-terminated", on_terminated as *const ());
@@ -420,6 +526,116 @@ impl View {
             unsafe { (self.shared.api.gtk_window_set_title)(window, title.as_ptr()) };
         }
     }
+
+    /// Run `f` with the live window, if it is still open.
+    fn with_window(&self, f: impl FnOnce(&Api, Ptr)) {
+        if let Some(window) = self.shared.window() {
+            f(self.shared.api, window);
+        }
+    }
+
+    pub(crate) fn size(&self) -> Option<(f64, f64)> {
+        self.shared.size().map(|(w, h)| (f64::from(w), f64::from(h)))
+    }
+
+    pub(crate) fn set_size(&self, width: f64, height: f64) {
+        // SAFETY: a live window.
+        self.with_window(|api, w| unsafe { (api.gtk_window_resize)(w, px(width), px(height)) });
+    }
+
+    pub(crate) fn position(&self) -> Option<(f64, f64)> {
+        self.shared.position().map(|(x, y)| (f64::from(x), f64::from(y)))
+    }
+
+    pub(crate) fn set_position(&self, x: f64, y: f64) {
+        // SAFETY: a live window.
+        self.with_window(|api, w| unsafe { (api.gtk_window_move)(w, x.round() as c_int, y.round() as c_int) });
+    }
+
+    pub(crate) fn set_min_size(&self, width: f64, height: f64) {
+        let view = self.shared.view.get();
+        if !view.is_null() {
+            // SAFETY: a live view.
+            unsafe { (self.shared.api.gtk_widget_set_size_request)(view, px(width), px(height)) };
+        }
+    }
+
+    pub(crate) fn set_fullscreen(&self, on: bool) {
+        // SAFETY: a live window.
+        self.with_window(|api, w| unsafe { if on { (api.gtk_window_fullscreen)(w) } else { (api.gtk_window_unfullscreen)(w) } });
+    }
+
+    pub(crate) fn is_fullscreen(&self) -> bool {
+        // SAFETY: a live GdkWindow.
+        self.shared.gdk_window().is_some_and(|g| unsafe { (self.shared.api.gdk_window_get_state)(g) } & GDK_WINDOW_STATE_FULLSCREEN != 0)
+    }
+
+    pub(crate) fn set_maximized(&self, on: bool) {
+        // SAFETY: a live window.
+        self.with_window(|api, w| unsafe { if on { (api.gtk_window_maximize)(w) } else { (api.gtk_window_unmaximize)(w) } });
+    }
+
+    pub(crate) fn is_maximized(&self) -> bool {
+        // SAFETY: a live window.
+        self.shared.window().is_some_and(|w| unsafe { (self.shared.api.gtk_window_is_maximized)(w) } != FALSE)
+    }
+
+    pub(crate) fn minimize(&self) {
+        // SAFETY: a live window.
+        self.with_window(|api, w| unsafe { (api.gtk_window_iconify)(w) });
+    }
+
+    pub(crate) fn set_always_on_top(&self, on: bool) {
+        // SAFETY: a live window.
+        self.with_window(|api, w| unsafe { (api.gtk_window_set_keep_above)(w, GBool::from(on)) });
+    }
+
+    pub(crate) fn focus(&self) {
+        // SAFETY: a live window.
+        self.with_window(|api, w| unsafe { (api.gtk_window_present)(w) });
+    }
+
+    pub(crate) fn start_drag(&self) {
+        // SAFETY: GTK has started, so there is a display with a seat; the
+        // pointer's position is read into the slots, then the drag starts
+        // from it with the first button, as a title bar's would.
+        self.with_window(|api, w| unsafe {
+            let seat = (api.gdk_display_get_default_seat)((api.gdk_display_get_default)());
+            let pointer = if seat.is_null() { std::ptr::null_mut() } else { (api.gdk_seat_get_pointer)(seat) };
+            if pointer.is_null() {
+                return;
+            }
+            let (mut x, mut y) = (0, 0);
+            (api.gdk_device_get_position)(pointer, std::ptr::null_mut(), &mut x, &mut y);
+            (api.gtk_window_begin_move_drag)(w, 1, x, y, 0);
+        });
+    }
+
+    pub(crate) fn scale_factor(&self) -> f64 {
+        // SAFETY: a live window.
+        self.shared.window().map_or(1.0, |w| f64::from(unsafe { (self.shared.api.gtk_widget_get_scale_factor)(w) }.max(1)))
+    }
+
+    pub(crate) fn work_area(&self) -> Option<Area> {
+        let api = self.shared.api;
+        let window = self.shared.gdk_window()?;
+        // SAFETY: GTK has started; a shown window's monitor, and a slot for
+        // its work area.
+        unsafe {
+            let monitor = (api.gdk_display_get_monitor_at_window)((api.gdk_display_get_default)(), window);
+            if monitor.is_null() {
+                return None;
+            }
+            let mut r = GdkRect::default();
+            (api.gdk_monitor_get_workarea)(monitor, &mut r);
+            Some(Area { x: f64::from(r.x), y: f64::from(r.y), width: f64::from(r.width), height: f64::from(r.height) })
+        }
+    }
+}
+
+/// Logical pixels as GTK's whole ones, at least 1.
+fn px(v: f64) -> c_int {
+    v.round().clamp(1.0, f64::from(c_int::MAX)) as c_int
 }
 
 impl Drop for View {
@@ -479,6 +695,24 @@ unsafe extern "C" fn on_destroy(_window: Ptr, data: Ptr) {
     shared.window.set(std::ptr::null_mut());
     shared.view.set(std::ptr::null_mut());
     shared.hooks.emit(Event::Closed);
+}
+
+unsafe extern "C" fn on_configure(_window: Ptr, _event: Ptr, data: Ptr) -> GBool {
+    // SAFETY: connected with Shared data.
+    let shared = unsafe { shared(data) };
+    let position = shared.position();
+    if position.is_some() && position != shared.position.get() {
+        shared.position.set(position);
+        if let Some((x, y)) = position {
+            shared.hooks.emit(Event::Moved { x: f64::from(x), y: f64::from(y) });
+        }
+    }
+    if let Some(size) = shared.size().filter(|&s| s != shared.size.get()) {
+        shared.size.set(size);
+        shared.hooks.emit(Event::Resized { width: f64::from(size.0), height: f64::from(size.1) });
+    }
+    // Not handled: GTK goes on to lay the window out.
+    FALSE
 }
 
 unsafe extern "C" fn on_decide_policy(_view: Ptr, decision: Ptr, kind: c_int, data: Ptr) -> GBool {
