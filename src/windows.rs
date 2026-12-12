@@ -391,7 +391,8 @@ impl Com {
     /// # Safety
     /// `p` is null or a COM object with a reference for this to own.
     unsafe fn own(p: Ptr) -> Option<Com> {
-        (!p.is_null()).then_some(Com(p))
+        // A null result owns no reference. Even a temporary Com would call Release.
+        if p.is_null() { None } else { Some(Com(p)) }
     }
 
     /// Take a reference of this code's own to `p`, which a callback lends.
@@ -1332,4 +1333,13 @@ fn on_resource(weak: Weak<Shared>) -> Com {
             }
         }
     })
+}
+
+#[test]
+fn querying_an_unsupported_interface_keeps_the_handler_live() {
+    let handler = handler::<Ptr, Ptr>(IID_WEB_MESSAGE_RECEIVED, |_, _| {});
+    assert!(handler.query(&IID_ENVIRONMENT10).is_none());
+    let supported = handler.query(&IID_WEB_MESSAGE_RECEIVED).expect("handler interface");
+    drop(handler);
+    assert!(supported.query(&IID_IUNKNOWN).is_some());
 }

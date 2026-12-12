@@ -17,14 +17,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # The engine the add-on loads, and a display for the engine test. Nothing to build
       # against: the add-on needs no development packages.
       - name: WebKitGTK and Xvfb
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-0 webkitgtk-webdriver xvfb openbox
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       # The engine test skips itself without a display unless this is set, so here a
       # missing display fails instead of passing quietly.
       - name: Tests
@@ -33,10 +35,10 @@ jobs:
           WISP_WEBVIEW_REQUIRE_DISPLAY: '1'
           WISP_WEBVIEW_SHOTS: ${{ runner.temp }}/shots
         shell: bash
-        run: mkdir -p "$WISP_WEBVIEW_SHOTS" && cargo test
+        run: mkdir -p "$WISP_WEBVIEW_SHOTS" && cargo test --locked
       - name: Screenshots
         if: always() && runner.os == 'macOS'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-shots
           path: ${{ runner.temp }}/shots
@@ -47,8 +49,8 @@ jobs:
         env:
           WISP_WEBVIEW_REQUIRE_DISPLAY: '1'
           WISP_WEBVIEW_WINDOW_MANAGER: '1'
-        run: xvfb-run -a -s '-screen 0 1600x1000x24' sh -c 'openbox & sleep 1; cargo test'
+        run: xvfb-run -a -s '-screen 0 1600x1000x24' sh -c 'openbox & sleep 1; cargo test --locked'
       # wisp-webview's automation hook, driven as an app's own UI tests would drive it.
       - name: WebDriver
         if: runner.os == 'Linux'
-        run: cargo build --example hello && xvfb-run -a python3 ci/webdriver.py target/debug/examples/hello
+        run: cargo build --locked --example hello && xvfb-run -a python3 ci/webdriver.py target/debug/examples/hello
