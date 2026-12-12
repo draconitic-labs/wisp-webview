@@ -1,23 +1,10 @@
 # wisp-webview
 
-An add-on for [wisp](https://github.com/draconitic-labs/wisp) apps: web
-content in a window, through the operating system's own web engine.
-
-wisp draws everything itself and depends on nothing. That stays true: this
-add-on is a separate crate that an app opts into when it also needs to show
-a web page. It opens a window holding the system's engine and runs it on
-wisp's event loop, so one app can have wisp windows and webviews side by
-side, and the page talks to the app through its ordinary messages.
-
-| Platform | Engine | How it is reached |
-|---|---|---|
-| Linux | WebKitGTK 4.1 in a GTK 3 window | `dlopen` when the first webview opens, so building needs no development packages; GLib's main loop joins wisp's `poll` |
-| Windows | WebView2 (Microsoft Edge) | its COM interfaces, in a window of the add-on's own; wisp's loop already serves the thread's messages |
-| macOS | WKWebView | the Objective-C runtime and WebKit.framework; wisp's loop already runs AppKit's |
-
-The only crate it depends on is wisp.
+Use the operating system's web engine to show a page in a [wisp](https://github.com/draconitic-labs/wisp) desktop app. Native windows and webviews share one event loop, so a button in a page can open a native window or ask Rust for a result. The [hello example](examples/hello.rs) shows both kinds of window together.
 
 ## Add it
+
+Add these dependencies to `Cargo.toml`. The only Rust crate that wisp-webview depends on is wisp.
 
 ```toml
 [dependencies]
@@ -25,17 +12,19 @@ wisp = { git = "https://github.com/draconitic-labs/wisp" }
 wisp-webview = { git = "https://github.com/draconitic-labs/wisp-webview" }
 ```
 
-Name wisp as the add-on does, with no branch, tag or rev, so that Cargo
-builds one wisp for both: with two, the add-on's `Proxy` would not be the
-app's. `Cargo.lock` records the commit of each, `--locked` holds a build to
-it, and `cargo update -p wisp -p wisp-webview` moves both.
+Keep the same Git URL for wisp in both places. Adding a branch, tag or revision to one declaration can make Cargo build two copies. Then the app and the webview have different `Proxy` types, even if their source is identical.
 
-On Linux the user's system needs WebKitGTK 4.1 and GTK 3 (Debian and Ubuntu:
-`libwebkit2gtk-4.1-0`; Fedora: `webkit2gtk4.1`); a package of the app should
-depend on them, since no tool can find a library loaded at run time. Windows
-10 and 11 have the WebView2 runtime; macOS has WebKit.
+Commit `Cargo.lock` and build with `--locked` to keep both revisions fixed. To update them together, run `cargo update -p wisp -p wisp-webview`.
 
-## Use
+### Runtime requirements
+
+- **Linux** uses WebKitGTK 4.1 in a GTK 3 window. The first webview loads WebKitGTK with `dlopen` and integrates GLib's event loop with wisp's `poll`. You can build without the development packages. Declare the runtime dependencies when packaging the app because automatic dependency detection can miss libraries loaded at runtime. The WebKitGTK package is `libwebkit2gtk-4.1-0` on Debian and Ubuntu and `webkit2gtk4.1` on Fedora.
+- **Windows** uses the Microsoft Edge WebView2 runtime through COM. The webview has its own window, and wisp handles the thread's messages. Windows 10 and 11 normally include this runtime.
+- **macOS** uses WKWebView through WebKit.framework and the Objective-C runtime. wisp already runs the AppKit event loop.
+
+## Open a page and handle a call
+
+This viewer opens a webview first. `wisp::run_until_quit` lets the app start without a separate native window. The app checks the origin, answers the `version` command and rejects unknown commands. When the window finishes closing, it quits.
 
 ```rust,no_run
 use wisp::prelude::*;
@@ -73,27 +62,32 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-`wisp::run_until_quit` runs an app that starts with no wisp window, since
-its first window is the webview; the app ends when it says so. In the page:
+From an allowed page, call Rust with `wisp.invoke`. The promise resolves to the version string the app supplied.
 
 ```js
 const version = await wisp.invoke("version", null);
 ```
 
-`examples/hello.rs` shows a page and a wisp window together: a button in the
-page opens the wisp window.
+### Navigation and permissions
 
-## The app's own pages
+The app's policy checks navigation in the main frame and its child frames. A refused navigation produces `Event::Blocked`. Use `same_origin` to limit an app to its own pages.
 
-An app serves its pages itself, under a scheme of its own, with no network
-port: `WebviewOptions::scheme(name, handler)` answers every address of that
-scheme. The origin is the same on every run, so the page's local storage is
-too.
+Pages cannot open another window directly. The engine blocks unsolicited popups, and the add-on refuses the remaining requests after consulting the policy.
+
+The app answers `wisp.invoke` only while the window shows an allowed page. The page supplies a command string. Rust decides which commands it recognizes and what each one can do.
+
+## Serve files bundled with the app
+
+An app can handle its own URLs without listening on a network port. A stable origin lets the page reuse local storage between runs.
+
+To embed a folder at build time, make `wisp-webview` available to `build.rs` as well. Use the same Git URL under `[build-dependencies]` in `Cargo.toml`.
 
 ```rust,ignore
 // build.rs: build the `ui` folder into the app
 fn main() { wisp_webview::scheme::embed("ui", "ui_files"); }
 ```
+
+Load the generated file list and register a handler for the `viewer` scheme.
 
 ```rust,ignore
 use wisp_webview::scheme;
@@ -106,97 +100,53 @@ let origin = scheme::origin("viewer");
 let allow = move |url: &str| wisp_webview::same_origin(url, &origin);
 ```
 
-`scheme::serve` answers `/` with `index.html` and adds the
-`Content-Security-Policy` given. A handler of the app's own can answer
-anything else, such as pictures from the user's files. On Linux and macOS
-the address is `viewer://localhost/`. WebView2 hands an app only `http`
-and `https` addresses, so on Windows it is `http://viewer.localhost/`;
-`scheme::url` and `scheme::origin` give the right one.
+`scheme::serve` maps `/` to `index.html` and adds the supplied `Content-Security-Policy`. You can supply a custom handler for other resources. Use `scheme_async` when a slow read should finish on another thread.
 
-## What a webview does
+On Linux and macOS, this example opens `viewer://localhost/`. WebView2 hands only HTTP and HTTPS requests to the app, so Windows uses `http://viewer.localhost/`. The `scheme::url` and `scheme::origin` helpers choose the appropriate form.
 
-- **Options**: title, size and minimum size, position, an app id (on Linux
-  the program name, Wayland app id and X11 window class, which desktops
-  match to the launcher), a script that runs before the page's own on every
-  load, incognito (nothing kept between runs), a folder for the engine's
-  files, developer tools, the app's schemes (answered in the handler, or
-  later from any thread with `scheme_async`, so a slow read does not hold
-  up the window), no system title bar, always on top, and the colour
-  behind the page.
-- **Events**, delivered as the app's messages: close requested (the close
-  button, or the page's `window.close()`), closed, a call from the page, a
-  page loaded, a navigation blocked, the engine failed, the window moved,
-  the page area resized, a snapshot taken and a print finished. More kinds
-  may come, so a `match` needs a `_` arm.
-- **Methods**: settle a call, run a script, ask to close (as the close
-  button does), close, set the title; get and set the size and position,
-  set the minimum size, fullscreen, maximize, minimize, always on top,
-  bring to the front, move with the pointer (`start_drag`, for a page that
-  draws its own title bar), the scale and the screen's work area, and
-  whether the window is minimized.
-- **Snapshot and print** (Linux for now): `snapshot` takes the page as the
-  window shows it, as a PNG, whatever covers the window; `print_to_pdf`
-  writes the page to a PDF file, laid out by its print rules, with the
-  margins given, through GTK's "Print to File" printer only, so nothing
-  reaches a real printer. Each answers with an event carrying the app's id.
-  On Windows and macOS those events say it is not there yet.
-- **File inputs** open the system's chooser on all three: WebKitGTK and
-  WebView2 show their own, and on macOS the add-on shows the open panel,
-  with several files or folders as the input asks.
-- **Wayland** lets no app place its windows or learn where they are, so
-  there `position` is `None`, `set_position` does nothing and no `Moved`
-  arrives. Nor does it say when a window is minimized, so there
-  `is_minimized` is false.
+## Control a webview
 
-## The page's boundary
+### Window settings
 
-- Every navigation, in the top frame and the frames inside it, goes to the
-  app's policy first. A refused one does not happen and arrives as
-  `Event::Blocked`. `same_origin` is the policy for an app that shows its
-  own pages only.
-- A page never opens another window. The engines' own popup blockers refuse
-  the ones no click asked for; the rest reach the policy and are refused.
-- `wisp.invoke` is answered only while the window shows a page the policy
-  allows. The page sends a string; it cannot name a native function, only a
-  command the app chooses to understand.
+At creation, choose the title, size, minimum size, position, background color, title bar and whether the window stays on top. On Linux the application ID also sets the program name, Wayland app ID and X11 window class used to match the desktop launcher.
 
-## Testing an app's interface
+You can choose an engine data folder, use incognito mode to discard data between runs, enable developer tools and run an initialization script before the page's scripts on every load.
 
-On Linux an app can be driven through WebDriver, as a browser is, for its
-own interface tests. Start it from `WebKitWebDriver` (Fedora:
-`webkitgtk6.0`; Ubuntu 26.04: `webkitgtk-webdriver`) with
-`WISP_WEBVIEW_AUTOMATION=1` in the environment and `browserName`
-`wisp-webview`; the webview then hands its page to the session. Without
-that variable nothing changes. `ci/webdriver.py` drives `examples/hello`
-this way: a WebDriver click goes through `wisp.invoke` to Rust and the
-answer shows in the page.
+At runtime, the app can change the title, size, position and minimum size. It can enter fullscreen mode, maximize, minimize, raise the window or keep it on top. For a custom title bar, `start_drag` moves the window with the pointer. The app can also query display scale, usable screen area and minimized state.
 
-## Testing
+Wayland leaves placement to the compositor. There, `position` returns `None`, `set_position` has no effect and the app receives no `Moved` event. Wayland also withholds the minimized state, so `is_minimized` returns false.
 
-All of these drive the real engine through wisp's loop and need a display.
-They pass on Linux in headless sway (Wayland) and under Xvfb with a window
-manager (X11), and on GitHub's Ubuntu, Windows and macOS runners.
+### Events and page operations
 
-- `tests/engine.rs`: the init script runs first, calls resolve and reject,
-  refused navigations and windows do not happen, a script the app runs
-  reaches the page, and closing goes through the app.
-- `tests/scheme.rs`: the page, its script and its data come from the app's
-  scheme; the handler's Content-Security-Policy stops an inline script; a
-  missing file is a 404; and local storage is still there in a second run.
-- `tests/window.rs`: size, position, fullscreen, maximize, always on top and
-  minimize, with the Moved and Resized events, for a window without a
-  title bar. Fullscreen and maximize are checked where a window manager
-  runs (`WISP_WEBVIEW_WINDOW_MANAGER=1`).
-- `tests/scheme_async.rs`: a scheme answered later, from other threads,
-  while the window's loop goes on (Linux); a dropped responder answers
-  with a 500.
-- `tests/capture.rs`: a snapshot is a PNG of the window's size with the
-  page in it, and the page prints to a one-page PDF by its print rules
-  (Linux); elsewhere both say they are not there yet.
-- `tests/file_input.rs` (macOS): a real click opens the open panel, Escape
-  cancels it and the page hears the cancel, then a file chosen by its path
-  reaches the page with its content.
+Events arrive as app messages. They report page loads, blocked navigation, calls, engine failures, moves, resizes, completed snapshots and print results. Include a `_` arm when matching events so the app can handle new variants.
+
+A close request and a closed window are separate events. The window's close button, `window.close()` and a request from Rust give the app a chance to respond before closing. Rust can also close the window directly, run a script or resolve or reject a call.
+
+File inputs open the system chooser. WebKitGTK and WebView2 provide their own integration. On macOS the add-on opens the system panel and allows multiple files or folders when the input requests them.
+
+### Capture and print
+
+On Linux, `snapshot` captures the visible page as a PNG even if another window covers it. `print_to_pdf` uses the page's print layout and the requested margins. It sends the result only to GTK's “Print to File” destination.
+
+Both operations return an event carrying the ID supplied by the app. On Windows and macOS the event reports that the operation is unavailable.
+
+## Test an app's interface
+
+On Linux, start the app from `WebKitWebDriver` with `WISP_WEBVIEW_AUTOMATION=1` and `browserName` set to `wisp-webview`. The driver comes from `webkitgtk6.0` on Fedora and `webkitgtk-webdriver` on Ubuntu 26.04. The webview joins a session only when you enable this option.
+
+[The WebDriver example](ci/webdriver.py) clicks a button in `examples/hello`. The click reaches Rust through `wisp.invoke`, and the page displays the reply.
+
+## Test the crate
+
+The integration tests run the system engine through wisp's event loop and need a display. They have run under headless sway on Wayland, Xvfb with a window manager on X11 and GitHub's Ubuntu, Windows and macOS runners.
+
+- [Engine](tests/engine.rs) checks script order, replies and rejections, navigation, blocked windows, script execution and closing.
+- [Scheme](tests/scheme.rs) checks bundled pages, scripts, data, the security policy, missing files and storage across runs.
+- [Window](tests/window.rs) checks a window without a title bar, including position, size, move and resize events, always-on-top mode and minimization. Set `WISP_WEBVIEW_WINDOW_MANAGER=1` with a window manager to check fullscreen and maximize.
+- [Asynchronous scheme](tests/scheme_async.rs) checks that the Linux event loop continues while another thread responds. Dropping the responder produces HTTP 500.
+- [Capture](tests/capture.rs) checks the PNG dimensions and page content and a one-page PDF on Linux. On other platforms it checks that both operations report their absence.
+- [File input](tests/file_input.rs) on macOS checks that a click opens the chooser, Escape reports cancellation and a selected file reaches the page with its contents.
 
 ## License
 
-MIT
+wisp-webview uses the [MIT License](LICENSE).
